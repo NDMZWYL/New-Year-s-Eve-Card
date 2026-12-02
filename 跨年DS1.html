@@ -1,0 +1,2193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>午夜将至 · 温柔奔赴新岁</title>
+
+<!--
+═══════════════════════════════════════════════════════════════════════
+  使用说明
+═══════════════════════════════════════════════════════════════════════
+  1. 本文件为单文件跨年动态贺卡，直接双击在浏览器中打开即可运行。
+  2. 跨年目标时间自动计算为「下一个元旦零点」，无需手动设置。
+  3. 【新增】右侧“演示模式”开关：
+     · 开启后忽略真实天数，从 3 秒开始播放完整零点动画（烟花高潮 +
+       礼盒开盖 + 祝福文案），用于快速预览效果。
+     · 关闭后恢复真实跨年倒计时，不影响正常使用。
+  4. 默认静音。点击右上角静音图标可开启/关闭电影氛围音乐。
+  5. 点击画面任意位置可手动发射烟花；移动端触摸同样支持。
+  6. 配色、文案、粒子数量集中在 JS 开头的 CONFIG 对象中。
+  7. 技术栈：Three.js r160（CDN）、Web Audio API 实时合成音频、
+     CSS backdrop-filter。粒子物理参考 a-small-firework 方案：
+     欧拉积分 + 重力 + 空气阻力。
+  8. 后期链：RenderPass → UnrealBloomPass → 自定义 ShaderPass
+     （暗角 + 电影调色 + 胶片颗粒）。Bloom 强度控制在 0.5 左右，
+     避免廉价过曝。[reference:1]
+  9. 性能策略：像素比封顶、粒子池复用、帧率监控自动降级（低于
+     28fps 时降低 Bloom 与像素比）。
+═══════════════════════════════════════════════════════════════════════
+-->
+
+<style>
+  /* ============================================================
+     全局重置 & 电影画幅
+     ============================================================ */
+  *, *::before, *::after {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  :root {
+    --ink: #0a0e17;
+    --champagne: #d4af7a;
+    --champagne-soft: #e8c99b;
+    --rose: #c9938e;
+    --ice: #a8c8d8;
+    --text-primary: #f2ece3;
+    --text-secondary: rgba(242, 236, 227, 0.62);
+    --serif: "Cormorant Garamond", Georgia, "Times New Roman", "Songti SC", serif;
+    --sans: "Helvetica Neue", -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #05080f;
+    color: var(--text-primary);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* 2.39:1 电影黑边 */
+  .letterbox {
+    position: fixed;
+    left: 0;
+    width: 100%;
+    height: 0;
+    background: #000;
+    z-index: 90;
+    pointer-events: none;
+    transition: height 0.8s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .letterbox.top { top: 0; }
+  .letterbox.bottom { bottom: 0; }
+
+  #webgl {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    z-index: 1;
+  }
+
+  /* 胶片颗粒叠加层（SVG turbulence，弱强度，静态无频闪） */
+  #grain-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    opacity: 0.14;
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 250 250' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+  }
+
+  /* 暗角 */
+  #vignette {
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    pointer-events: none;
+    background: radial-gradient(
+      ellipse 72% 62% at 50% 48%,
+      transparent 38%,
+      rgba(4, 7, 14, 0.42) 78%,
+      rgba(2, 4, 8, 0.82) 100%
+    );
+  }
+
+  /* 闪白转场遮罩 */
+  #flash {
+    position: fixed;
+    inset: 0;
+    z-index: 85;
+    background: #fff;
+    opacity: 0;
+    pointer-events: none;
+    will-change: opacity;
+  }
+
+  /* ============================================================
+     UI 层
+     ============================================================ */
+  #ui-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* ---------- 倒计时容器 ---------- */
+  #countdown-container {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: clamp(16px, 2.6vh, 30px);
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+    transition: opacity 2.4s cubic-bezier(0.22, 1, 0.36, 1),
+                transform 2.4s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: opacity, transform;
+  }
+  #countdown-container.visible {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  #countdown-container.final {
+    transform: scale(1.045);
+    transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 2.4s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #countdown-container.final .countdown-num {
+    text-shadow:
+      0 0 18px rgba(212, 175, 122, 0.35),
+      0 0 46px rgba(212, 175, 122, 0.18),
+      0 0 90px rgba(212, 175, 122, 0.08);
+  }
+
+  .countdown-glass {
+    position: relative;
+    padding: clamp(26px, 5vw, 52px) clamp(32px, 7vw, 76px);
+    border-radius: 20px;
+    background: rgba(12, 18, 32, 0.32);
+    backdrop-filter: blur(22px) saturate(1.25);
+    -webkit-backdrop-filter: blur(22px) saturate(1.25);
+    border: 1px solid rgba(212, 175, 122, 0.18);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.025) inset,
+      0 20px 70px rgba(0, 0, 0, 0.45),
+      0 0 60px rgba(212, 175, 122, 0.04);
+  }
+
+  .countdown-label {
+    text-align: center;
+    font-family: var(--serif);
+    font-size: clamp(11px, 1.5vw, 15px);
+    font-weight: 400;
+    letter-spacing: 0.38em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+    margin-bottom: clamp(18px, 3vh, 30px);
+    white-space: nowrap;
+  }
+  .countdown-label .year {
+    color: var(--champagne-soft);
+    font-weight: 500;
+  }
+
+  .countdown-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    gap: clamp(18px, 4.2vw, 46px);
+  }
+
+  .countdown-unit {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: clamp(6px, 1vh, 10px);
+    min-width: clamp(46px, 6.4vw, 82px);
+  }
+
+  .countdown-num {
+    font-family: var(--serif);
+    font-size: clamp(38px, 7.8vw, 86px);
+    font-weight: 300;
+    line-height: 1;
+    letter-spacing: 0.04em;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    text-shadow:
+      0 0 14px rgba(212, 175, 122, 0.18),
+      0 0 38px rgba(212, 175, 122, 0.08);
+    transition: text-shadow 0.6s ease;
+    will-change: transform, text-shadow;
+  }
+
+  .countdown-label-small {
+    font-family: var(--sans);
+    font-size: clamp(9px, 1.1vw, 12px);
+    font-weight: 400;
+    letter-spacing: 0.28em;
+    text-transform: uppercase;
+    color: rgba(242, 236, 227, 0.42);
+  }
+
+  .countdown-sep {
+    font-family: var(--serif);
+    font-size: clamp(28px, 5.2vw, 62px);
+    font-weight: 300;
+    color: rgba(212, 175, 122, 0.22);
+    align-self: flex-start;
+    margin-top: clamp(4px, 0.8vh, 8px);
+    user-select: none;
+  }
+
+  /* 零点翻转后的新年年份 */
+  #new-year-display {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: clamp(10px, 1.8vh, 18px);
+    opacity: 0;
+    transform: rotateX(90deg);
+    transform-origin: center center;
+    backface-visibility: hidden;
+    pointer-events: none;
+    transition: opacity 1.1s cubic-bezier(0.22, 1, 0.36, 1),
+                transform 1.1s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #countdown-container.flipped #countdown-row-wrap {
+    opacity: 0;
+    transform: rotateX(-90deg);
+    transition: opacity 0.8s ease, transform 0.8s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #countdown-container.flipped #new-year-display {
+    opacity: 1;
+    transform: rotateX(0deg);
+  }
+  #countdown-row-wrap {
+    transform-origin: center center;
+    backface-visibility: hidden;
+    transition: opacity 0.8s ease, transform 0.8s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .new-year-num {
+    font-family: var(--serif);
+    font-size: clamp(56px, 12vw, 128px);
+    font-weight: 300;
+    letter-spacing: 0.08em;
+    color: var(--champagne-soft);
+    text-shadow:
+      0 0 24px rgba(212, 175, 122, 0.35),
+      0 0 70px rgba(212, 175, 122, 0.15),
+      0 0 140px rgba(212, 175, 122, 0.06);
+    line-height: 1;
+  }
+  .new-year-sub {
+    font-family: var(--serif);
+    font-size: clamp(12px, 1.6vw, 17px);
+    letter-spacing: 0.36em;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+  }
+
+  /* ---------- 祝福贺卡层 ---------- */
+  #greeting-card {
+    position: absolute;
+    left: 50%;
+    bottom: clamp(8%, 12vh, 16%);
+    transform: translateX(-50%) translateY(18px);
+    width: min(640px, 86vw);
+    padding: clamp(22px, 3.6vw, 40px) clamp(26px, 4.8vw, 52px);
+    border-radius: 16px;
+    background: rgba(14, 20, 34, 0.34);
+    backdrop-filter: blur(26px) saturate(1.2);
+    -webkit-backdrop-filter: blur(26px) saturate(1.2);
+    border: 1px solid rgba(212, 175, 122, 0.26);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.02) inset,
+      0 24px 80px rgba(0, 0, 0, 0.5),
+      0 0 80px rgba(212, 175, 122, 0.05);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 2s cubic-bezier(0.22, 1, 0.36, 1),
+                transform 2s cubic-bezier(0.22, 1, 0.36, 1),
+                box-shadow 1.2s ease;
+    will-change: opacity, transform, box-shadow;
+  }
+  #greeting-card.visible {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+  #greeting-card.breathe {
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.03) inset,
+      0 24px 80px rgba(0, 0, 0, 0.5),
+      0 0 100px rgba(212, 175, 122, 0.12);
+  }
+
+  .greeting-main {
+    font-family: var(--serif);
+    font-size: clamp(17px, 2.2vw, 24px);
+    font-weight: 300;
+    line-height: 1.85;
+    letter-spacing: 0.06em;
+    color: var(--text-primary);
+    text-align: center;
+    min-height: 2em;
+  }
+
+  .greeting-sign {
+    margin-top: clamp(14px, 2.2vh, 22px);
+    font-family: var(--sans);
+    font-size: clamp(10px, 1.2vw, 13px);
+    font-weight: 300;
+    letter-spacing: 0.24em;
+    color: var(--text-secondary);
+    text-align: right;
+    opacity: 0;
+    transition: opacity 1.6s ease;
+  }
+  .greeting-sign.visible {
+    opacity: 1;
+  }
+
+  .type-cursor {
+    display: inline-block;
+    width: 1px;
+    height: 1.1em;
+    margin-left: 2px;
+    background: var(--champagne-soft);
+    vertical-align: text-bottom;
+    opacity: 0;
+    animation: cursorBlink 1.2s step-end infinite;
+  }
+  .type-cursor.active {
+    opacity: 0.7;
+  }
+  @keyframes cursorBlink {
+    0%, 100% { opacity: 0.7; }
+    50% { opacity: 0; }
+  }
+
+  /* ============================================================
+     右侧演示模式开关（极简，与静音按钮同一视觉语言）
+     ============================================================ */
+  #demo-toggle-wrap {
+    position: fixed;
+    right: max(20px, env(safe-area-inset-right));
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 95;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    pointer-events: auto;
+  }
+
+  #demo-toggle {
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    border: 1px solid rgba(212, 175, 122, 0.22);
+    background: rgba(10, 15, 28, 0.5);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    cursor: pointer;
+    position: relative;
+    padding: 0;
+    outline: none;
+    transition: border-color 0.4s ease, background 0.4s ease;
+  }
+  #demo-toggle::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgba(242, 236, 227, 0.55);
+    transition: transform 0.32s cubic-bezier(0.4, 1.4, 0.2, 1),
+                background 0.32s ease;
+  }
+  #demo-toggle[aria-checked="true"] {
+    border-color: rgba(212, 175, 122, 0.6);
+    background: rgba(212, 175, 122, 0.18);
+  }
+  #demo-toggle[aria-checked="true"]::after {
+    transform: translateX(20px);
+    background: var(--champagne-soft);
+    box-shadow: 0 0 8px rgba(212, 175, 122, 0.5);
+  }
+
+  #demo-label {
+    font-family: var(--sans);
+    font-size: 9px;
+    font-weight: 400;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: rgba(242, 236, 227, 0.35);
+    white-space: nowrap;
+    transition: color 0.3s ease;
+  }
+  #demo-toggle[aria-checked="true"] + #demo-label {
+    color: var(--champagne-soft);
+  }
+
+  /* ---------- 右上角静音按钮 ---------- */
+  #mute-btn {
+    position: fixed;
+    top: max(20px, env(safe-area-inset-top));
+    right: max(20px, env(safe-area-inset-right));
+    z-index: 95;
+    width: 42px;
+    height: 42px;
+    border-radius: 50%;
+    border: 1px solid rgba(212, 175, 122, 0.2);
+    background: rgba(10, 15, 28, 0.45);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    outline: none;
+    transition: border-color 0.4s ease, background 0.4s ease, transform 0.2s ease;
+    pointer-events: auto;
+  }
+  #mute-btn:hover {
+    border-color: rgba(212, 175, 122, 0.45);
+    background: rgba(18, 26, 44, 0.6);
+  }
+  #mute-btn:active {
+    transform: scale(0.94);
+  }
+  #mute-btn svg {
+    width: 18px;
+    height: 18px;
+    stroke: rgba(242, 236, 227, 0.75);
+    fill: none;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: stroke 0.3s ease;
+  }
+  #mute-btn:hover svg {
+    stroke: var(--champagne-soft);
+  }
+  #mute-btn .icon-unmuted { display: none; }
+  #mute-btn.unmuted .icon-muted { display: none; }
+  #mute-btn.unmuted .icon-unmuted { display: block; }
+
+  /* ============================================================
+     响应式
+     ============================================================ */
+  @media (max-aspect-ratio: 1/1) {
+    .letterbox { display: none; }
+    #countdown-container { transform: translateY(0) scale(0.92); }
+    #countdown-container.visible { transform: translateY(0) scale(1); }
+    #countdown-container.final { transform: scale(1.02); }
+    .countdown-row { gap: clamp(10px, 3vw, 22px); }
+    .countdown-unit { min-width: clamp(38px, 11vw, 60px); }
+    #greeting-card { bottom: 6%; }
+    #demo-toggle-wrap {
+      right: 14px;
+      top: auto;
+      bottom: 100px;
+      transform: none;
+    }
+  }
+
+  @media (max-height: 520px) {
+    .countdown-glass { padding: 18px 24px; }
+    .countdown-num { font-size: clamp(28px, 6vh, 48px); }
+    #greeting-card { padding: 14px 20px; }
+    .greeting-main { font-size: clamp(13px, 2.2vh, 17px); }
+    #demo-toggle-wrap { bottom: 80px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+</style>
+</head>
+<body>
+
+  <div class="letterbox top" id="letterbox-top"></div>
+  <div class="letterbox bottom" id="letterbox-bottom"></div>
+
+  <canvas id="webgl"></canvas>
+
+  <div id="vignette"></div>
+  <div id="grain-overlay"></div>
+  <div id="flash"></div>
+
+  <!-- UI 层 -->
+  <div id="ui-layer">
+    <div id="countdown-container">
+      <div class="countdown-glass">
+        <div class="countdown-label">
+          距离 <span class="year" id="target-year-label">2026</span> 还有
+        </div>
+
+        <div id="countdown-row-wrap">
+          <div class="countdown-row" id="countdown-row">
+            <div class="countdown-unit">
+              <span class="countdown-num" id="days">00</span>
+              <span class="countdown-label-small">天</span>
+            </div>
+            <div class="countdown-sep">·</div>
+            <div class="countdown-unit">
+              <span class="countdown-num" id="hours">00</span>
+              <span class="countdown-label-small">时</span>
+            </div>
+            <div class="countdown-sep">·</div>
+            <div class="countdown-unit">
+              <span class="countdown-num" id="minutes">00</span>
+              <span class="countdown-label-small">分</span>
+            </div>
+            <div class="countdown-sep">·</div>
+            <div class="countdown-unit">
+              <span class="countdown-num" id="seconds">00</span>
+              <span class="countdown-label-small">秒</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="new-year-display">
+          <div class="new-year-num" id="new-year-num">2026</div>
+          <div class="new-year-sub">HAPPY NEW YEAR</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="greeting-card">
+      <div class="greeting-main">
+        <span id="greeting-text"></span><span class="type-cursor" id="type-cursor"></span>
+      </div>
+      <div class="greeting-sign" id="greeting-sign"></div>
+    </div>
+  </div>
+
+  <!-- 右侧演示模式开关 -->
+  <div id="demo-toggle-wrap">
+    <button id="demo-toggle" role="switch" aria-checked="false" aria-label="演示模式"></button>
+    <span id="demo-label">快进</span>
+  </div>
+
+  <!-- 静音按钮 -->
+  <button id="mute-btn" aria-label="切换声音" title="切换声音">
+    <svg class="icon-muted" viewBox="0 0 24 24" aria-hidden="true">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+      <line x1="23" y1="9" x2="17" y2="15"></line>
+      <line x1="17" y1="9" x2="23" y2="15"></line>
+    </svg>
+    <svg class="icon-unmuted" viewBox="0 0 24 24" aria-hidden="true">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+    </svg>
+  </button>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <script type="module">
+  import * as THREE from 'three';
+  import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+  import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+  import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+  import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+  /* ============================================================
+     0. 配置中心
+     ============================================================ */
+  const CONFIG = {
+    targetYear: null, // null = 自动计算下一个元旦
+
+    greetings: [
+      { main: '愿新岁温柔，万事顺遂', sign: '—— 致每一个认真生活的人' },
+      { main: '夜色深时，星光更亮', sign: '—— 新年快乐' },
+      { main: '慢慢走，沿途有光', sign: '—— 与温柔相逢' },
+      { main: '所行皆坦途，所盼皆可期', sign: '—— 祝万事称心' },
+      { main: '朝暮与年岁并往，美好与你同航', sign: '—— 新年安康' },
+      { main: '心有暖意，岁岁安澜', sign: '—— 敬平凡也闪光的我们' },
+    ],
+
+    palette: [
+      new THREE.Color('#d4af7a'), // 香槟金
+      new THREE.Color('#f2ece3'), // 暖白
+      new THREE.Color('#d8a7a0'), // 淡玫
+      new THREE.Color('#a8c8d8'), // 冰蓝
+    ],
+
+    baseParticleBudget: 7000,
+    mobileParticleBudget: 3200,
+
+    shapes: ['willow', 'ring', 'star', 'dandelion'],
+
+    autoFireIntervalMin: 4200,
+    autoFireIntervalMax: 8200,
+
+    climaxDuration: 8000,
+  };
+
+  /* ============================================================
+     1. 基础环境
+     ============================================================ */
+  const canvas = document.getElementById('webgl');
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+                   window.matchMedia('(max-width: 768px)').matches;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const renderer = new THREE.WebGLRenderer({
+    canvas,
+    antialias: false,
+    alpha: false,
+    powerPreference: 'high-performance',
+    stencil: false,
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.5 : 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 0.92;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#05080f');
+  scene.fog = new THREE.FogExp2('#070b14', 0.012);
+
+  const camera = new THREE.PerspectiveCamera(
+    35,
+    window.innerWidth / window.innerHeight,
+    0.1,
+    220
+  );
+  camera.position.set(0, 2.2, 18);
+  camera.lookAt(0, 2.8, 0);
+
+  const clock = new THREE.Clock();
+
+  /* ============================================================
+     2. 后期处理链
+        RenderPass → UnrealBloomPass → 电影调色 ShaderPass
+        Bloom 强度 0.52，阈值 0.86，克制柔和。[reference:3]
+     ============================================================ */
+  const composer = new EffectComposer(renderer);
+  composer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.5 : 2));
+  composer.setSize(window.innerWidth, window.innerHeight);
+
+  const renderPass = new RenderPass(scene, camera);
+  composer.addPass(renderPass);
+
+  const bloomPass = new UnrealBloomPass(
+    new THREE.Vector2(window.innerWidth, window.innerHeight),
+    0.52,
+    0.42,
+    0.86
+  );
+  composer.addPass(bloomPass);
+
+  const CinematicShader = {
+    uniforms: {
+      tDiffuse: { value: null },
+      uTime: { value: 0 },
+      uResolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+      uGrainIntensity: { value: reducedMotion ? 0.02 : 0.055 },
+    },
+    vertexShader: /* glsl */`
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform sampler2D tDiffuse;
+      uniform float uTime;
+      uniform vec2 uResolution;
+      uniform float uGrainIntensity;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 uv = vUv;
+
+        // 轻微色差
+        float ca = 0.0012;
+        vec3 col;
+        col.r = texture2D(tDiffuse, uv + vec2(ca, 0.0)).r;
+        col.g = texture2D(tDiffuse, uv).g;
+        col.b = texture2D(tDiffuse, uv - vec2(ca, 0.0)).b;
+
+        // 暗角
+        float dist = distance(uv, vec2(0.5));
+        float vignette = smoothstep(0.82, 0.32, dist);
+        col *= vignette;
+
+        // 阴影偏冷蓝，高光偏暖香槟金
+        float luma = dot(col, vec3(0.299, 0.587, 0.114));
+        vec3 shadowTint = vec3(0.86, 0.92, 1.10);
+        vec3 highlightTint = vec3(1.10, 1.03, 0.90);
+        vec3 tint = mix(shadowTint, highlightTint, smoothstep(0.18, 0.82, luma));
+        col *= tint;
+
+        // 静态胶片颗粒，无频闪
+        vec2 grainCoord = uv * uResolution + fract(uTime) * 100.0;
+        float grain = fract(sin(dot(grainCoord, vec2(12.9898, 78.233))) * 43758.5453);
+        col += (grain - 0.5) * uGrainIntensity;
+
+        col = min(col, vec3(1.0));
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  };
+
+  const cinematicPass = new ShaderPass(CinematicShader);
+  cinematicPass.renderToScreen = true;
+  composer.addPass(cinematicPass);
+
+  /* ============================================================
+     3. 场景层：星空、城市、雾
+     ============================================================ */
+  const starGeometry = new THREE.BufferGeometry();
+  const starCount = isMobile ? 1200 : 2600;
+  const starPositions = new Float32Array(starCount * 3);
+  const starSizes = new Float32Array(starCount);
+  const starPhases = new Float32Array(starCount);
+
+  for (let i = 0; i < starCount; i++) {
+    const r = 55 + Math.random() * 60;
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+    starPositions[i * 3] = Math.sin(phi) * Math.cos(theta) * r;
+    starPositions[i * 3 + 1] = Math.abs(Math.cos(phi)) * r * 0.55 + 8;
+    starPositions[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * r - 20;
+    starSizes[i] = 0.35 + Math.random() * 1.15;
+    starPhases[i] = Math.random() * Math.PI * 2;
+  }
+
+  starGeometry.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+  starGeometry.setAttribute('aSize', new THREE.BufferAttribute(starSizes, 1));
+  starGeometry.setAttribute('aPhase', new THREE.BufferAttribute(starPhases, 1));
+
+  const starMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uPixelRatio: { value: renderer.getPixelRatio() },
+    },
+    vertexShader: /* glsl */`
+      attribute float aSize;
+      attribute float aPhase;
+      uniform float uTime;
+      uniform float uPixelRatio;
+      varying float vAlpha;
+      void main() {
+        vec3 pos = position;
+        float breathe = 0.82 + 0.18 * sin(uTime * 0.35 + aPhase);
+        vAlpha = breathe * 0.55;
+        vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+        gl_PointSize = aSize * uPixelRatio * (260.0 / -mv.z);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      varying float vAlpha;
+      void main() {
+        float d = length(gl_PointCoord - 0.5);
+        if (d > 0.5) discard;
+        float glow = smoothstep(0.5, 0.05, d);
+        vec3 starColor = mix(vec3(0.72, 0.80, 0.92), vec3(1.0, 0.94, 0.82), 0.45);
+        gl_FragColor = vec4(starColor, vAlpha * glow);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const stars = new THREE.Points(starGeometry, starMaterial);
+  scene.add(stars);
+
+  // 城市剪影
+  const cityGroup = new THREE.Group();
+  const buildingMaterial = new THREE.MeshBasicMaterial({
+    color: '#070b14',
+    transparent: true,
+    opacity: 0.85,
+  });
+
+  const buildingData = [];
+  for (let i = 0; i < 26; i++) {
+    const w = 2 + Math.random() * 5;
+    const h = 4 + Math.random() * 16;
+    const d = 2 + Math.random() * 4;
+    const x = (Math.random() - 0.5) * 70;
+    const z = -18 - Math.random() * 28;
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), buildingMaterial);
+    mesh.position.set(x, h / 2 - 2, z);
+    cityGroup.add(mesh);
+    buildingData.push({ x, z, w, h, d });
+  }
+
+  // 远景窗户微光
+  const windowGeo = new THREE.BufferGeometry();
+  const windowCount = isMobile ? 160 : 340;
+  const windowPos = new Float32Array(windowCount * 3);
+  const windowCol = new Float32Array(windowCount * 3);
+  const windowSize = new Float32Array(windowCount);
+
+  for (let i = 0; i < windowCount; i++) {
+    const b = buildingData[Math.floor(Math.random() * buildingData.length)];
+    const side = Math.random() > 0.5 ? 1 : -1;
+    windowPos[i * 3] = b.x + side * b.w * 0.51;
+    windowPos[i * 3 + 1] = Math.random() * b.h * 0.8 + 1;
+    windowPos[i * 3 + 2] = b.z + (Math.random() - 0.5) * b.d;
+    const warm = Math.random() > 0.25;
+    if (warm) {
+      windowCol[i * 3] = 1.0; windowCol[i * 3 + 1] = 0.84; windowCol[i * 3 + 2] = 0.58;
+    } else {
+      windowCol[i * 3] = 0.65; windowCol[i * 3 + 1] = 0.78; windowCol[i * 3 + 2] = 0.92;
+    }
+    windowSize[i] = 0.3 + Math.random() * 0.7;
+  }
+
+  windowGeo.setAttribute('position', new THREE.BufferAttribute(windowPos, 3));
+  windowGeo.setAttribute('aColor', new THREE.BufferAttribute(windowCol, 3));
+  windowGeo.setAttribute('aSize', new THREE.BufferAttribute(windowSize, 1));
+
+  const windowMaterial = new THREE.ShaderMaterial({
+    uniforms: { uPixelRatio: { value: renderer.getPixelRatio() } },
+    vertexShader: /* glsl */`
+      attribute vec3 aColor;
+      attribute float aSize;
+      uniform float uPixelRatio;
+      varying vec3 vColor;
+      void main() {
+        vColor = aColor;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uPixelRatio * (120.0 / -mv.z);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      varying vec3 vColor;
+      void main() {
+        float d = length(gl_PointCoord - 0.5);
+        if (d > 0.5) discard;
+        float glow = smoothstep(0.5, 0.1, d);
+        gl_FragColor = vec4(vColor, 0.55 * glow);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const windowLights = new THREE.Points(windowGeo, windowMaterial);
+  scene.add(windowLights);
+  scene.add(cityGroup);
+
+  // 体积雾平面
+  const fogPlaneMaterial = new THREE.MeshBasicMaterial({
+    color: '#1a2438',
+    transparent: true,
+    opacity: 0.06,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+  for (let i = 0; i < 3; i++) {
+    const fogPlane = new THREE.Mesh(new THREE.PlaneGeometry(140, 18), fogPlaneMaterial);
+    fogPlane.position.set(0, 1.5 + i * 3.2, -12 - i * 6);
+    fogPlane.rotation.x = -0.06;
+    scene.add(fogPlane);
+  }
+
+  // 照明
+  const ambientLight = new THREE.AmbientLight('#2a3550', 1.2);
+  scene.add(ambientLight);
+
+  const keyLight = new THREE.DirectionalLight('#f0d8b8', 1.6);
+  keyLight.position.set(3, 8, 5);
+  scene.add(keyLight);
+
+  const rimLight = new THREE.PointLight('#8aa8d0', 0.9, 30, 2);
+  rimLight.position.set(-5, 3, 2);
+  scene.add(rimLight);
+
+  /* ============================================================
+     4. 烟花粒子系统
+        物理：欧拉积分 + 重力 + 空气阻力（参考 a-small-firework）
+        v.y += g * dt; v *= drag; pos += v * dt
+     ============================================================ */
+  const PARTICLE_BUDGET = isMobile ? CONFIG.mobileParticleBudget : CONFIG.baseParticleBudget;
+
+  const positions = new Float32Array(PARTICLE_BUDGET * 3);
+  const colors = new Float32Array(PARTICLE_BUDGET * 3);
+  const sizes = new Float32Array(PARTICLE_BUDGET);
+  const alphas = new Float32Array(PARTICLE_BUDGET);
+
+  const particleState = new Array(PARTICLE_BUDGET).fill(null).map(() => ({
+    active: false,
+    vx: 0, vy: 0, vz: 0,
+    gravity: 0,
+    drag: 0.985,
+    life: 0,
+    maxLife: 1,
+    baseSize: 0,
+    color: new THREE.Color(),
+  }));
+
+  let nextParticleIndex = 0;
+
+  const particleGeometry = new THREE.BufferGeometry();
+  particleGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  particleGeometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+  particleGeometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+  particleGeometry.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+  particleGeometry.setDrawRange(0, PARTICLE_BUDGET);
+
+  const particleMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uPixelRatio: { value: renderer.getPixelRatio() },
+    },
+    vertexShader: /* glsl */`
+      attribute vec3 aColor;
+      attribute float aSize;
+      attribute float aAlpha;
+      uniform float uPixelRatio;
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        vColor = aColor;
+        vAlpha = aAlpha;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uPixelRatio * (340.0 / -mv.z);
+        gl_PointSize = clamp(gl_PointSize, 0.6, 24.0);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        vec2 c = gl_PointCoord - 0.5;
+        float d = length(c);
+        if (d > 0.5) discard;
+        float core = smoothstep(0.5, 0.0, d);
+        float glow = smoothstep(0.5, 0.18, d);
+        float intensity = core * 0.85 + glow * 0.35;
+        vec3 finalColor = vColor;
+        float luma = dot(vColor, vec3(0.299, 0.587, 0.114));
+        if (luma > 0.7) {
+          finalColor = mix(vColor, vec3(1.0, 0.97, 0.90), 0.35);
+        }
+        gl_FragColor = vec4(finalColor, vAlpha * intensity);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+  particleSystem.frustumCulled = false;
+  scene.add(particleSystem);
+
+  function acquireParticle() {
+    for (let i = 0; i < PARTICLE_BUDGET; i++) {
+      const idx = (nextParticleIndex + i) % PARTICLE_BUDGET;
+      if (!particleState[idx].active) {
+        nextParticleIndex = (idx + 1) % PARTICLE_BUDGET;
+        particleState[idx].active = true;
+        return idx;
+      }
+    }
+    const idx = nextParticleIndex;
+    nextParticleIndex = (idx + 1) % PARTICLE_BUDGET;
+    particleState[idx].active = true;
+    return idx;
+  }
+
+  function spawnParticle(origin, velocity, color, size, life, gravity, drag) {
+    const idx = acquireParticle();
+    const s = particleState[idx];
+
+    positions[idx * 3] = origin.x;
+    positions[idx * 3 + 1] = origin.y;
+    positions[idx * 3 + 2] = origin.z;
+
+    colors[idx * 3] = color.r;
+    colors[idx * 3 + 1] = color.g;
+    colors[idx * 3 + 2] = color.b;
+
+    s.vx = velocity.x;
+    s.vy = velocity.y;
+    s.vz = velocity.z;
+    s.gravity = gravity;
+    s.drag = drag;
+    s.life = life;
+    s.maxLife = life;
+    s.baseSize = size;
+    s.color.copy(color);
+
+    sizes[idx] = size;
+    alphas[idx] = 1;
+  }
+
+  function recycleParticle(idx) {
+    particleState[idx].active = false;
+    alphas[idx] = 0;
+    sizes[idx] = 0;
+    positions[idx * 3 + 1] = -999;
+  }
+
+  function updateParticles(dt) {
+    const dragExp = dt * 60;
+    let dirty = false;
+
+    for (let i = 0; i < PARTICLE_BUDGET; i++) {
+      const s = particleState[i];
+      if (!s.active) continue;
+
+      s.life -= dt;
+      if (s.life <= 0) {
+        recycleParticle(i);
+        dirty = true;
+        continue;
+      }
+
+      s.vy += s.gravity * dt;
+      const dragFactor = Math.pow(s.drag, dragExp);
+      s.vx *= dragFactor;
+      s.vy *= dragFactor;
+      s.vz *= dragFactor;
+
+      positions[i * 3] += s.vx * dt;
+      positions[i * 3 + 1] += s.vy * dt;
+      positions[i * 3 + 2] += s.vz * dt;
+
+      const lifeRatio = s.life / s.maxLife;
+      let alpha;
+      if (lifeRatio > 0.3) {
+        alpha = 1.0;
+      } else {
+        alpha = lifeRatio / 0.3;
+      }
+      const sizeRatio = 0.6 + 0.4 * lifeRatio;
+      alphas[i] = alpha * 0.92;
+      sizes[i] = s.baseSize * sizeRatio;
+
+      dirty = true;
+    }
+
+    if (dirty) {
+      particleGeometry.attributes.position.needsUpdate = true;
+      particleGeometry.attributes.aSize.needsUpdate = true;
+      particleGeometry.attributes.aAlpha.needsUpdate = true;
+    }
+  }
+
+  function randomSphereDirection() {
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+    return new THREE.Vector3(
+      Math.sin(phi) * Math.cos(theta),
+      Math.cos(phi),
+      Math.sin(phi) * Math.sin(theta)
+    );
+  }
+
+  function generateVelocity(shape, i, count, speedBase) {
+    switch (shape) {
+      case 'willow': {
+        const dir = randomSphereDirection();
+        dir.y = Math.abs(dir.y) * 0.7 + dir.y * 0.3;
+        return dir.multiplyScalar(speedBase * (0.75 + Math.random() * 0.35));
+      }
+      case 'ring': {
+        const angle = (i / count) * Math.PI * 2;
+        const r = 0.85 + Math.random() * 0.15;
+        return new THREE.Vector3(
+          Math.cos(angle) * r * speedBase,
+          (Math.random() - 0.5) * speedBase * 0.12,
+          Math.sin(angle) * r * speedBase
+        );
+      }
+      case 'star': {
+        const rays = 5 + Math.floor(Math.random() * 3);
+        const rayIndex = i % rays;
+        const rayAngle = (rayIndex / rays) * Math.PI * 2;
+        const spread = 0.08;
+        return new THREE.Vector3(
+          Math.cos(rayAngle) * speedBase + (Math.random() - 0.5) * spread * speedBase,
+          (Math.random() - 0.5) * spread * speedBase,
+          Math.sin(rayAngle) * speedBase + (Math.random() - 0.5) * spread * speedBase
+        );
+      }
+      case 'dandelion':
+      default: {
+        const dir = randomSphereDirection();
+        const tangent = new THREE.Vector3(
+          (Math.random() - 0.5),
+          (Math.random() - 0.5),
+          (Math.random() - 0.5)
+        ).normalize().multiplyScalar(0.25);
+        return dir.add(tangent).multiplyScalar(speedBase * (0.62 + Math.random() * 0.28));
+      }
+    }
+  }
+
+  function launchFirework(origin, shape = null, forcedColor = null) {
+    const chosenShape = shape || CONFIG.shapes[Math.floor(Math.random() * CONFIG.shapes.length)];
+    const color = forcedColor || CONFIG.palette[Math.floor(Math.random() * CONFIG.palette.length)];
+
+    const startPos = new THREE.Vector3(origin.x, -1, origin.z);
+    const targetY = 6 + Math.random() * 7;
+
+    const rocketIdx = acquireParticle();
+    const rocket = particleState[rocketIdx];
+    positions[rocketIdx * 3] = startPos.x;
+    positions[rocketIdx * 3 + 1] = startPos.y;
+    positions[rocketIdx * 3 + 2] = startPos.z;
+    colors[rocketIdx * 3] = color.r * 0.9;
+    colors[rocketIdx * 3 + 1] = color.g * 0.85;
+    colors[rocketIdx * 3 + 2] = color.b * 0.8;
+    rocket.vx = 0;
+    rocket.vy = 16 + Math.random() * 4;
+    rocket.vz = 0;
+    rocket.gravity = -6;
+    rocket.drag = 0.992;
+    rocket.life = 1.2;
+    rocket.maxLife = 1.2;
+    rocket.baseSize = 1.6;
+    sizes[rocketIdx] = 1.6;
+    alphas[rocketIdx] = 1;
+
+    const explosionTimer = setTimeout(() => {
+      const explodePos = new THREE.Vector3(
+        startPos.x + (Math.random() - 0.5) * 0.6,
+        targetY,
+        startPos.z + (Math.random() - 0.5) * 0.6
+      );
+
+      let count, speedBase, gravity, drag, sizeBase, lifeBase;
+
+      switch (chosenShape) {
+        case 'willow':
+          count = Math.floor(PARTICLE_BUDGET * 0.16);
+          speedBase = 4.2; gravity = -7.5; drag = 0.972;
+          sizeBase = 2.4; lifeBase = 3.2;
+          break;
+        case 'ring':
+          count = Math.floor(PARTICLE_BUDGET * 0.14);
+          speedBase = 5.8; gravity = -2.2; drag = 0.983;
+          sizeBase = 1.7; lifeBase = 2.4;
+          break;
+        case 'star':
+          count = Math.floor(PARTICLE_BUDGET * 0.13);
+          speedBase = 6.2; gravity = -3.0; drag = 0.981;
+          sizeBase = 1.5; lifeBase = 2.0;
+          break;
+        default:
+          count = Math.floor(PARTICLE_BUDGET * 0.18);
+          speedBase = 3.6; gravity = -1.4; drag = 0.976;
+          sizeBase = 2.0; lifeBase = 3.6;
+          break;
+      }
+
+      count = Math.min(count, 1200);
+
+      for (let i = 0; i < count; i++) {
+        const vel = generateVelocity(chosenShape, i, count, speedBase);
+        const c = color.clone();
+        c.offsetHSL(
+          (Math.random() - 0.5) * 0.06,
+          (Math.random() - 0.5) * 0.12,
+          (Math.random() - 0.5) * 0.15
+        );
+        if (Math.random() > 0.86) {
+          c.copy(CONFIG.palette[Math.floor(Math.random() * CONFIG.palette.length)]);
+        }
+
+        spawnParticle(
+          explodePos.clone().add(new THREE.Vector3(
+            (Math.random() - 0.5) * 0.3,
+            (Math.random() - 0.5) * 0.3,
+            (Math.random() - 0.5) * 0.3
+          )),
+          vel, c,
+          sizeBase * (0.65 + Math.random() * 0.7),
+          lifeBase * (0.7 + Math.random() * 0.6),
+          gravity, drag
+        );
+      }
+
+      const emberCount = Math.floor(count * 0.18);
+      for (let i = 0; i < emberCount; i++) {
+        const dir = randomSphereDirection();
+        spawnParticle(
+          explodePos.clone(),
+          dir.multiplyScalar(speedBase * 0.28),
+          color.clone().multiplyScalar(0.7),
+          1.0,
+          4.2 + Math.random() * 2.0,
+          -0.8, 0.988
+        );
+      }
+
+      flashBloom(0.18, 600);
+      playExplosionSound(chosenShape);
+    }, 1050);
+
+    return () => clearTimeout(explosionTimer);
+  }
+
+  let bloomFlashTimer = null;
+  function flashBloom(amount, duration) {
+    if (reducedMotion) return;
+    const baseStrength = 0.52;
+    bloomPass.strength = baseStrength + amount;
+    clearTimeout(bloomFlashTimer);
+    bloomFlashTimer = setTimeout(() => {
+      bloomPass.strength = baseStrength;
+    }, duration);
+  }
+
+  /* ============================================================
+     5. 礼盒动画
+     ============================================================ */
+  const giftGroup = new THREE.Group();
+  giftGroup.position.set(0, -4, -2);
+  giftGroup.visible = false;
+  scene.add(giftGroup);
+
+  function createVelvetMaterial(baseColor) {
+    return new THREE.MeshPhysicalMaterial({
+      color: baseColor,
+      roughness: 0.88,
+      metalness: 0.0,
+      sheen: 0.9,
+      sheenColor: new THREE.Color('#c9a87c'),
+      sheenRoughness: 0.65,
+      clearcoat: 0.0,
+    });
+  }
+
+  const ribbonMaterial = new THREE.MeshStandardMaterial({
+    color: '#d4af7a',
+    metalness: 0.92,
+    roughness: 0.22,
+    emissive: new THREE.Color('#4a3518'),
+    emissiveIntensity: 0.35,
+  });
+
+  function createGiftBox(velvetColor) {
+    const group = new THREE.Group();
+    const bodyMat = createVelvetMaterial(velvetColor);
+    const lidMat = createVelvetMaterial(new THREE.Color(velvetColor).offsetHSL(0, 0, 0.04));
+
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1, 0.78, 1), bodyMat);
+    body.position.y = 0.39;
+    group.add(body);
+
+    const lid = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.14, 1.06), lidMat);
+    lid.position.y = 0.855;
+    group.add(lid);
+    group.userData.lid = lid;
+
+    const rib1 = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.8, 1.02), ribbonMaterial);
+    rib1.position.y = 0.4;
+    group.add(rib1);
+    const rib2 = new THREE.Mesh(new THREE.BoxGeometry(1.02, 0.8, 0.09), ribbonMaterial);
+    rib2.position.y = 0.4;
+    group.add(rib2);
+
+    const lidRib1 = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.15, 1.08), ribbonMaterial);
+    lidRib1.position.y = 0.855;
+    group.add(lidRib1);
+    const lidRib2 = new THREE.Mesh(new THREE.BoxGeometry(1.08, 0.15, 0.09), ribbonMaterial);
+    lidRib2.position.y = 0.855;
+    group.add(lidRib2);
+
+    const bowGeo = new THREE.TorusGeometry(0.12, 0.035, 8, 16);
+    const bow1 = new THREE.Mesh(bowGeo, ribbonMaterial);
+    bow1.position.set(-0.1, 0.93, 0);
+    bow1.rotation.z = 0.5;
+    group.add(bow1);
+    const bow2 = new THREE.Mesh(bowGeo, ribbonMaterial);
+    bow2.position.set(0.1, 0.93, 0);
+    bow2.rotation.z = -0.5;
+    group.add(bow2);
+
+    return group;
+  }
+
+  const giftBoxes = [];
+  const giftColors = ['#3a2a2e', '#2a2e3a', '#2e2a26', '#2a2a30', '#30262a'];
+  const giftLayout = [
+    { x: -7.5, z: -4.5, s: 0.85, rot: 0.2 },
+    { x: 6.8, z: -5.2, s: 0.75, rot: -0.35 },
+    { x: -3.2, z: -7.0, s: 0.6, rot: 0.5 },
+    { x: 3.8, z: -7.5, s: 0.55, rot: -0.15 },
+    { x: 0.5, z: -3.8, s: 0.95, rot: 0.05 },
+  ];
+
+  giftLayout.forEach((layout, i) => {
+    const box = createGiftBox(new THREE.Color(giftColors[i % giftColors.length]));
+    box.position.set(layout.x, -4, layout.z);
+    box.scale.setScalar(layout.s);
+    box.rotation.y = layout.rot;
+    box.userData.originalY = 1.2 + Math.random() * 0.8;
+    box.userData.floatDelay = i * 180;
+    box.userData.lidOpen = false;
+    giftGroup.add(box);
+    giftBoxes.push(box);
+  });
+
+  function triggerGiftAnimation() {
+    giftGroup.visible = true;
+
+    giftBoxes.forEach((box) => {
+      const targetY = box.userData.originalY;
+      const startY = box.position.y;
+      const startTime = performance.now() + box.userData.floatDelay;
+      const duration = 2200;
+
+      function animateGift(now) {
+        if (now < startTime) {
+          requestAnimationFrame(animateGift);
+          return;
+        }
+        const t = Math.min((now - startTime) / duration, 1);
+        // ease-out 柔和弹性[reference:5]
+        const ease = 1 - Math.pow(1 - t, 3);
+        const overshoot = Math.sin(t * Math.PI) * 0.08;
+        box.position.y = startY + (targetY - startY) * ease + overshoot;
+        box.rotation.y += 0.0006;
+
+        if (t > 0.65 && !box.userData.lidOpen) {
+          box.userData.lidOpen = true;
+          openLid(box);
+        }
+
+        if (t < 1) {
+          requestAnimationFrame(animateGift);
+        }
+      }
+      requestAnimationFrame(animateGift);
+    });
+  }
+
+  function openLid(box) {
+    const lid = box.userData.lid;
+    if (!lid) return;
+    const startY = lid.position.y;
+    const startRot = lid.rotation.z;
+    const startTime = performance.now();
+    const duration = 1800;
+
+    function animateLid(now) {
+      const t = Math.min((now - startTime) / duration, 1);
+      const ease = 1 - Math.pow(1 - t, 4);
+      lid.position.y = startY + ease * 0.85;
+      lid.rotation.z = startRot + ease * 0.45;
+      lid.rotation.x = ease * 0.15;
+
+      if (t < 1) {
+        requestAnimationFrame(animateLid);
+      }
+    }
+    requestAnimationFrame(animateLid);
+
+    const worldPos = new THREE.Vector3();
+    box.getWorldPosition(worldPos);
+    for (let j = 0; j < 26; j++) {
+      const dir = randomSphereDirection();
+      dir.y = Math.abs(dir.y) * 0.8 + 0.2;
+      spawnParticle(
+        worldPos.clone().add(new THREE.Vector3(0, 0.9, 0)),
+        dir.multiplyScalar(1.2 + Math.random() * 2.2),
+        CONFIG.palette[Math.floor(Math.random() * CONFIG.palette.length)],
+        1.0 + Math.random() * 0.8,
+        1.8 + Math.random() * 1.5,
+        -1.2, 0.984
+      );
+    }
+  }
+
+  /* ============================================================
+     6. 音频系统（Web Audio API 实时合成，零外部文件）
+        默认静音，用户点击静音按钮后初始化
+     ============================================================ */
+  let audioCtx = null;
+  let masterGain = null;
+  let audioEnabled = false;
+  let bgmTimer = null;
+
+  const scale = [220.00, 261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33];
+  const bassNotes = [110.00, 130.81, 146.83, 164.81];
+
+  function initAudio() {
+    if (audioCtx) return;
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 0.0;
+    masterGain.connect(audioCtx.destination);
+
+    const convolver = audioCtx.createConvolver();
+    const irLength = audioCtx.sampleRate * 3.2;
+    const irBuffer = audioCtx.createBuffer(2, irLength, audioCtx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = irBuffer.getChannelData(ch);
+      for (let i = 0; i < irLength; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / irLength, 3.2);
+      }
+    }
+    convolver.buffer = irBuffer;
+
+    const wetGain = audioCtx.createGain();
+    wetGain.gain.value = 0.35;
+    convolver.connect(wetGain);
+    wetGain.connect(masterGain);
+
+    const dryGain = audioCtx.createGain();
+    dryGain.gain.value = 0.65;
+    dryGain.connect(masterGain);
+
+    const masterFilter = audioCtx.createBiquadFilter();
+    masterFilter.type = 'lowpass';
+    masterFilter.frequency.value = 3200;
+    masterFilter.Q.value = 0.6;
+    masterFilter.connect(dryGain);
+    masterFilter.connect(convolver);
+
+    audioCtx._masterFilter = masterFilter;
+    audioCtx._wetGain = wetGain;
+    audioCtx._dryGain = dryGain;
+  }
+
+  function playPianoNote(freq, when, volume = 0.08, duration = 2.8) {
+    if (!audioCtx) return;
+    const t = when || audioCtx.currentTime;
+
+    const partials = [
+      { ratio: 1.0, gain: 1.0, type: 'sine' },
+      { ratio: 2.0, gain: 0.32, type: 'sine' },
+      { ratio: 3.0, gain: 0.12, type: 'triangle' },
+    ];
+
+    const noteGain = audioCtx.createGain();
+    noteGain.gain.setValueAtTime(0, t);
+    noteGain.gain.linearRampToValueAtTime(volume, t + 0.04);
+    noteGain.gain.exponentialRampToValueAtTime(volume * 0.55, t + 0.28);
+    noteGain.gain.exponentialRampToValueAtTime(0.0001, t + duration);
+    noteGain.connect(audioCtx._masterFilter);
+
+    partials.forEach((p) => {
+      const osc = audioCtx.createOscillator();
+      osc.type = p.type;
+      osc.frequency.value = freq * p.ratio;
+
+      const pGain = audioCtx.createGain();
+      pGain.gain.value = p.gain;
+      osc.connect(pGain);
+      pGain.connect(noteGain);
+
+      osc.start(t);
+      osc.stop(t + duration + 0.1);
+    });
+  }
+
+  function playBassNote(freq, when, volume = 0.045) {
+    if (!audioCtx) return;
+    const t = when || audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(volume, t + 0.6);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 5.0);
+
+    osc.connect(g);
+    g.connect(audioCtx._masterFilter);
+    osc.start(t);
+    osc.stop(t + 5.2);
+  }
+
+  function startBGM() {
+    if (!audioCtx || bgmTimer) return;
+
+    function scheduleNext() {
+      if (!audioEnabled) return;
+      const now = audioCtx.currentTime;
+
+      const noteCount = Math.random() > 0.6 ? 2 : 1;
+      for (let i = 0; i < noteCount; i++) {
+        const freq = scale[Math.floor(Math.random() * scale.length)];
+        const offset = i * 0.18 + Math.random() * 0.1;
+        playPianoNote(freq, now + offset, 0.04 + Math.random() * 0.035, 2.8 + Math.random() * 1.6);
+      }
+
+      if (Math.random() > 0.72) {
+        playBassNote(bassNotes[Math.floor(Math.random() * bassNotes.length)], now, 0.038);
+      }
+
+      const nextDelay = 3500 + Math.random() * 3500;
+      bgmTimer = setTimeout(scheduleNext, nextDelay);
+    }
+
+    bgmTimer = setTimeout(scheduleNext, 1800);
+  }
+
+  function playMidnightImpact() {
+    if (!audioCtx || !audioEnabled) return;
+    const now = audioCtx.currentTime;
+
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(58, now);
+    osc.frequency.exponentialRampToValueAtTime(32, now + 1.2);
+
+    const oscGain = audioCtx.createGain();
+    oscGain.gain.setValueAtTime(0, now);
+    oscGain.gain.linearRampToValueAtTime(0.22, now + 0.06);
+    oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 2.4);
+
+    osc.connect(oscGain);
+    oscGain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 2.5);
+
+    const noiseBuffer = audioCtx.createBuffer(1, audioCtx.sampleRate * 1.8, audioCtx.sampleRate);
+    const noiseData = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < noiseData.length; i++) {
+      noiseData[i] = Math.random() * 2 - 1;
+    }
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = noiseBuffer;
+
+    const lowpass = audioCtx.createBiquadFilter();
+    lowpass.type = 'lowpass';
+    lowpass.frequency.setValueAtTime(680, now);
+    lowpass.frequency.exponentialRampToValueAtTime(70, now + 1.6);
+    lowpass.Q.value = 0.8;
+
+    const noiseGain = audioCtx.createGain();
+    noiseGain.gain.setValueAtTime(0, now);
+    noiseGain.gain.linearRampToValueAtTime(0.09, now + 0.05);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.7);
+
+    noise.connect(lowpass);
+    lowpass.connect(noiseGain);
+    noiseGain.connect(audioCtx.destination);
+    noise.start(now);
+    noise.stop(now + 1.8);
+  }
+
+  function playExplosionSound(shape) {
+    if (!audioCtx || !audioEnabled) return;
+    const now = audioCtx.currentTime;
+
+    const bufferSize = audioCtx.sampleRate * 0.5;
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / bufferSize, 2.5);
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = shape === 'willow' ? 420 : shape === 'ring' ? 680 : 520;
+
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0, now);
+    g.gain.linearRampToValueAtTime(0.035, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(audioCtx._masterFilter);
+    src.start(now);
+    src.stop(now + 0.6);
+  }
+
+  const muteBtn = document.getElementById('mute-btn');
+  muteBtn.addEventListener('click', async () => {
+    if (!audioCtx) {
+      initAudio();
+    }
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+
+    audioEnabled = !audioEnabled;
+
+    if (audioEnabled) {
+      masterGain.gain.cancelScheduledValues(audioCtx.currentTime);
+      masterGain.gain.setValueAtTime(masterGain.gain.value, audioCtx.currentTime);
+      masterGain.gain.linearRampToValueAtTime(0.32, audioCtx.currentTime + 1.8);
+      muteBtn.classList.add('unmuted');
+      muteBtn.setAttribute('aria-label', '关闭声音');
+      startBGM();
+    } else {
+      masterGain.gain.cancelScheduledValues(audioCtx.currentTime);
+      masterGain.gain.setValueAtTime(masterGain.gain.value, audioCtx.currentTime);
+      masterGain.gain.linearRampToValueAtTime(0.0, audioCtx.currentTime + 1.2);
+      muteBtn.classList.remove('unmuted');
+      muteBtn.setAttribute('aria-label', '开启声音');
+      clearTimeout(bgmTimer);
+      bgmTimer = null;
+    }
+  });
+
+  /* ============================================================
+     7. 倒计时 & 时序状态机（含演示模式）
+        - 真实模式：基于 Date 差值计算，后台标签页不漂移。[reference:6]
+        - 演示模式：3 秒后强制触发零点动画，不等待真实天数。
+     ============================================================ */
+  const countdownContainer = document.getElementById('countdown-container');
+  const targetYearLabel = document.getElementById('target-year-label');
+  const newYearNum = document.getElementById('new-year-num');
+  const els = {
+    days: document.getElementById('days'),
+    hours: document.getElementById('hours'),
+    minutes: document.getElementById('minutes'),
+    seconds: document.getElementById('seconds'),
+  };
+
+  // 目标时间
+  let targetTime;
+  if (CONFIG.targetYear) {
+    targetTime = new Date(CONFIG.targetYear, 0, 1, 0, 0, 0, 0);
+  } else {
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const thisNewYear = new Date(currentYear, 0, 1, 0, 0, 0, 0);
+    if (now >= thisNewYear) {
+      targetTime = new Date(currentYear + 1, 0, 1, 0, 0, 0, 0);
+    } else {
+      targetTime = thisNewYear;
+    }
+  }
+
+  const targetYear = targetTime.getFullYear();
+  targetYearLabel.textContent = targetYear;
+  newYearNum.textContent = targetYear;
+
+  // 状态机
+  let state = 'loading'; // loading | ambient | countdown | final10 | zero | climax | afterglow
+  let lastTickSecond = -1;
+  let final10Triggered = false;
+  let zeroTriggered = false;
+  let demoMode = false;
+  let demoTimer = null;
+
+  // ---------- 演示模式开关逻辑 ----------
+  const demoToggle = document.getElementById('demo-toggle');
+  const demoLabel = document.getElementById('demo-label');
+
+  function setDemoMode(enabled) {
+    demoMode = enabled;
+    demoToggle.setAttribute('aria-checked', String(enabled));
+    demoLabel.textContent = enabled ? '快进中' : '快进';
+
+    if (enabled) {
+      clearTimeout(demoTimer);
+      // 如果已经触发过零点，先重置状态
+      if (zeroTriggered) {
+        resetForDemo();
+      }
+      // 确保倒计时可见
+      countdownContainer.classList.add('visible');
+      countdownContainer.classList.remove('flipped', 'final');
+      zeroTriggered = false;
+      final10Triggered = false;
+      state = 'countdown';
+
+      // 从 3 开始演示倒计时
+      let demoSeconds = 3;
+      els.days.textContent = '00';
+      els.hours.textContent = '00';
+      els.minutes.textContent = '00';
+      els.seconds.textContent = String(demoSeconds).padStart(2, '0');
+
+      // 3 秒 → 2 → 1 → 0（触发零点）
+      demoTimer = setInterval(() => {
+        demoSeconds--;
+        if (demoSeconds >= 0) {
+          els.seconds.textContent = String(Math.max(demoSeconds, 0)).padStart(2, '0');
+        }
+        if (demoSeconds <= 0) {
+          clearInterval(demoTimer);
+          // 触发零点动画
+          if (!zeroTriggered) {
+            triggerZero();
+          }
+          // 演示完成后自动关闭开关（3 秒后）
+          setTimeout(() => {
+            if (demoMode) {
+              demoToggle.setAttribute('aria-checked', 'false');
+              demoLabel.textContent = '快进';
+              demoMode = false;
+            }
+          }, 3200);
+        }
+      }, 1000);
+
+    } else {
+      // 关闭演示：清理演示定时器，恢复真实倒计时
+      clearInterval(demoTimer);
+      clearTimeout(demoTimer);
+      demoTimer = null;
+
+      // 如果已经触发过零点，重置
+      if (zeroTriggered) {
+        resetForDemo();
+      }
+
+      // 恢复真实倒计时
+      countdownContainer.classList.remove('flipped', 'final');
+      zeroTriggered = false;
+      final10Triggered = false;
+      state = 'countdown';
+      updateCountdown();
+    }
+  }
+
+  function resetForDemo() {
+    zeroTriggered = false;
+    final10Triggered = false;
+    state = 'countdown';
+    countdownContainer.classList.remove('flipped', 'final');
+    greetingCard.classList.remove('visible');
+    greetingSignEl.classList.remove('visible');
+    giftGroup.visible = false;
+    giftBoxes.forEach((b) => {
+      b.position.y = -4;
+      b.userData.lidOpen = false;
+      const lid = b.userData.lid;
+      if (lid) {
+        lid.position.y = 0.855;
+        lid.rotation.z = 0;
+        lid.rotation.x = 0;
+      }
+    });
+    flash.style.opacity = '0';
+    // 清除所有粒子
+    for (let i = 0; i < PARTICLE_BUDGET; i++) {
+      recycleParticle(i);
+    }
+    particleGeometry.attributes.position.needsUpdate = true;
+    particleGeometry.attributes.aSize.needsUpdate = true;
+    particleGeometry.attributes.aAlpha.needsUpdate = true;
+  }
+
+  demoToggle.addEventListener('click', () => {
+    setDemoMode(!demoMode);
+  });
+
+  // ---------- 真实倒计时更新 ----------
+  function updateCountdown() {
+    if (demoMode) return; // 演示模式由独立定时器驱动
+
+    const now = new Date();
+    const diff = targetTime - now;
+
+    if (diff <= 0) {
+      if (!zeroTriggered) triggerZero();
+      return;
+    }
+
+    const totalSeconds = Math.floor(diff / 1000);
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    els.days.textContent = String(days).padStart(2, '0');
+    els.hours.textContent = String(hours).padStart(2, '0');
+    els.minutes.textContent = String(minutes).padStart(2, '0');
+    els.seconds.textContent = String(seconds).padStart(2, '0');
+
+    if (totalSeconds <= 10 && !final10Triggered) {
+      final10Triggered = true;
+      state = 'final10';
+      countdownContainer.classList.add('final');
+      startCameraBreathing();
+    }
+
+    if (totalSeconds !== lastTickSecond) {
+      lastTickSecond = totalSeconds;
+    }
+  }
+
+  // ---------- 零点触发 ----------
+  function triggerZero() {
+    zeroTriggered = true;
+    state = 'zero';
+
+    countdownContainer.classList.add('flipped');
+    countdownContainer.classList.remove('final');
+
+    const flash = document.getElementById('flash');
+    flash.style.transition = 'opacity 0.2s ease-out';
+    flash.style.opacity = '0.58';
+    setTimeout(() => {
+      flash.style.transition = 'opacity 0.8s ease-in';
+      flash.style.opacity = '0';
+    }, 200);
+
+    // 全屏烟花齐发
+    for (let i = 0; i < 9; i++) {
+      setTimeout(() => {
+        launchFirework(
+          new THREE.Vector3(
+            (Math.random() - 0.5) * 22,
+            0,
+            -3 - Math.random() * 8
+          )
+        );
+      }, i * 120 + Math.random() * 80);
+    }
+
+    setTimeout(() => triggerGiftAnimation(), 400);
+    setTimeout(() => showGreeting(0), 900);
+    triggerCameraShake();
+    playMidnightImpact();
+
+    state = 'climax';
+    let climaxFireCount = 0;
+    const climaxInterval = setInterval(() => {
+      if (climaxFireCount > 18) {
+        clearInterval(climaxInterval);
+        state = 'afterglow';
+        return;
+      }
+      launchFirework(
+        new THREE.Vector3(
+          (Math.random() - 0.5) * 26,
+          0,
+          -4 - Math.random() * 10
+        )
+      );
+      climaxFireCount++;
+    }, 380);
+
+    setTimeout(() => {
+      clearInterval(climaxInterval);
+      state = 'afterglow';
+    }, CONFIG.climaxDuration);
+  }
+
+  /* ---------- 镜头呼吸 & 震动 ---------- */
+  let cameraBreathPhase = 0;
+  let cameraBreathing = false;
+
+  function startCameraBreathing() {
+    cameraBreathing = true;
+  }
+
+  let shakeIntensity = 0;
+  let shakeDecay = 0.94;
+
+  function triggerCameraShake() {
+    shakeIntensity = 0.06;
+    shakeDecay = 0.94;
+  }
+
+  /* ---------- 祝福贺卡 ---------- */
+  const greetingCard = document.getElementById('greeting-card');
+  const greetingTextEl = document.getElementById('greeting-text');
+  const greetingSignEl = document.getElementById('greeting-sign');
+  const typeCursor = document.getElementById('type-cursor');
+
+  let greetingIndex = 0;
+  let typewriterTimer = null;
+  let greetingLoopTimer = null;
+
+  function showGreeting(index) {
+    greetingIndex = index % CONFIG.greetings.length;
+    const data = CONFIG.greetings[greetingIndex];
+
+    greetingCard.classList.add('visible');
+    greetingSignEl.classList.remove('visible');
+    typeCursor.classList.add('active');
+
+    let charIndex = 0;
+    greetingTextEl.textContent = '';
+    clearInterval(typewriterTimer);
+
+    typewriterTimer = setInterval(() => {
+      if (charIndex < data.main.length) {
+        greetingTextEl.textContent += data.main[charIndex];
+        charIndex++;
+      } else {
+        clearInterval(typewriterTimer);
+        typeCursor.classList.remove('active');
+        setTimeout(() => {
+          greetingSignEl.textContent = data.sign;
+          greetingSignEl.classList.add('visible');
+        }, 400);
+
+        clearTimeout(greetingLoopTimer);
+        greetingLoopTimer = setTimeout(() => {
+          greetingCard.classList.remove('visible');
+          greetingSignEl.classList.remove('visible');
+          setTimeout(() => showGreeting(greetingIndex + 1), 2200);
+        }, 7000);
+      }
+    }, 120);
+  }
+
+  /* ============================================================
+     8. 自动烟花 & 交互
+     ============================================================ */
+  let autoFireTimeout = null;
+  function scheduleAutoFire() {
+    if (autoFireTimeout) clearTimeout(autoFireTimeout);
+
+    const isClimax = state === 'climax' || state === 'zero';
+    const isFinal10 = state === 'final10';
+
+    let minDelay = CONFIG.autoFireIntervalMin;
+    let maxDelay = CONFIG.autoFireIntervalMax;
+
+    if (isClimax) {
+      minDelay = 280; maxDelay = 520;
+    } else if (isFinal10) {
+      minDelay = 1800; maxDelay = 3200;
+    } else if (state === 'afterglow') {
+      minDelay = 5200; maxDelay = 9000;
+    }
+
+    const delay = minDelay + Math.random() * (maxDelay - minDelay);
+
+    autoFireTimeout = setTimeout(() => {
+      if (state !== 'loading' && state !== 'ambient') {
+        const origin = new THREE.Vector3(
+          (Math.random() - 0.5) * (isMobile ? 12 : 20),
+          0,
+          -4 - Math.random() * 8
+        );
+        launchFirework(origin);
+      }
+      scheduleAutoFire();
+    }, delay);
+  }
+
+  function handlePointerFire(e) {
+    if (state === 'loading') return;
+    const x = (e.clientX / window.innerWidth - 0.5) * 2;
+    const z = -4 - Math.random() * 6;
+    const origin = new THREE.Vector3(x * 16, 0, z);
+    launchFirework(origin);
+  }
+
+  window.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('#mute-btn') || e.target.closest('#demo-toggle-wrap')) return;
+    handlePointerFire(e);
+  });
+
+  // 鼠标视差
+  let mouseX = 0, mouseY = 0;
+  let targetMouseX = 0, targetMouseY = 0;
+
+  window.addEventListener('pointermove', (e) => {
+    targetMouseX = (e.clientX / window.innerWidth - 0.5) * 2;
+    targetMouseY = (e.clientY / window.innerHeight - 0.5) * 2;
+  });
+
+  /* ============================================================
+     9. 帧率监控 & 自动降级
+     ============================================================ */
+  let frameCount = 0;
+  let fpsTimer = 0;
+  let currentFPS = 60;
+  let degraded = false;
+
+  function monitorPerformance(dt) {
+    frameCount++;
+    fpsTimer += dt;
+    if (fpsTimer >= 1.0) {
+      currentFPS = frameCount / fpsTimer;
+      frameCount = 0;
+      fpsTimer = 0;
+
+      if (currentFPS < 28 && !degraded && state !== 'loading') {
+        degraded = true;
+        bloomPass.strength = 0.38;
+        cinematicPass.uniforms.uGrainIntensity.value = 0.03;
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1));
+        composer.setPixelRatio(1);
+        console.warn('[电影贺卡] 性能自动降级：降低 Bloom 与像素比');
+      }
+    }
+  }
+
+  /* ============================================================
+     10. 响应式
+     ============================================================ */
+  function updateLetterbox() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const ratio = w / h;
+    const letterboxTop = document.getElementById('letterbox-top');
+    const letterboxBottom = document.getElementById('letterbox-bottom');
+
+    if (ratio > 1.45) {
+      const filmHeight = w / 2.39;
+      const barHeight = Math.max(0, (h - filmHeight) / 2);
+      letterboxTop.style.height = `${barHeight}px`;
+      letterboxBottom.style.height = `${barHeight}px`;
+    } else {
+      letterboxTop.style.height = '0px';
+      letterboxBottom.style.height = '0px';
+    }
+  }
+
+  function onResize() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.5 : 2));
+    renderer.setSize(w, h);
+    composer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.5 : 2));
+    composer.setSize(w, h);
+
+    bloomPass.setSize(w, h);
+    cinematicPass.uniforms.uResolution.value.set(w, h);
+
+    particleMaterial.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+    starMaterial.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+    windowMaterial.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+
+    updateLetterbox();
+  }
+
+  window.addEventListener('resize', () => {
+    clearTimeout(window._resizeTimer);
+    window._resizeTimer = setTimeout(onResize, 120);
+  });
+
+  updateLetterbox();
+
+  /* ============================================================
+     11. 主循环
+     ============================================================ */
+  function animate() {
+    requestAnimationFrame(animate);
+
+    const dt = Math.min(clock.getDelta(), 0.05);
+    const elapsed = clock.elapsedTime;
+
+    monitorPerformance(dt);
+
+    stars.rotation.y += dt * 0.003;
+    mouseX += (targetMouseX - mouseX) * 0.02;
+    mouseY += (targetMouseY - mouseY) * 0.02;
+    stars.position.x = mouseX * 0.8;
+    stars.position.y = -mouseY * 0.5;
+
+    starMaterial.uniforms.uTime.value = elapsed;
+
+    updateParticles(dt);
+
+    if (cameraBreathing) {
+      cameraBreathPhase += dt * 0.6;
+      const breathScale = 1 + Math.sin(cameraBreathPhase) * 0.008;
+      camera.position.z = 18 * breathScale;
+      camera.fov = 35 - Math.sin(cameraBreathPhase) * 0.35;
+      camera.updateProjectionMatrix();
+    }
+
+    if (shakeIntensity > 0.001) {
+      camera.position.x = (Math.random() - 0.5) * shakeIntensity;
+      camera.position.y = 2.2 + (Math.random() - 0.5) * shakeIntensity;
+      shakeIntensity *= shakeDecay;
+    } else {
+      camera.position.x *= 0.9;
+      camera.position.y += (2.2 - camera.position.y) * 0.06;
+    }
+
+    camera.lookAt(0, 3.2, -2);
+
+    if (giftGroup.visible) {
+      giftGroup.position.y = Math.sin(elapsed * 0.3) * 0.06;
+    }
+
+    cinematicPass.uniforms.uTime.value = elapsed;
+
+    if (state === 'climax' || state === 'afterglow') {
+      const breathe = 0.5 + 0.5 * Math.sin(elapsed * 1.2);
+      if (breathe > 0.6) {
+        greetingCard.classList.add('breathe');
+      } else {
+        greetingCard.classList.remove('breathe');
+      }
+    }
+
+    composer.render();
+  }
+
+  /* ============================================================
+     12. 启动序列
+     ============================================================ */
+  function boot() {
+    setTimeout(() => {
+      state = 'countdown';
+      countdownContainer.classList.add('visible');
+      scheduleAutoFire();
+
+      setTimeout(() => {
+        launchFirework(
+          new THREE.Vector3((Math.random() - 0.5) * 8, 0, -6)
+        );
+      }, 2200);
+    }, 1600);
+  }
+
+  boot();
+  animate();
+
+  // 真实倒计时低频驱动（演示模式下跳过）
+  setInterval(() => {
+    if (!zeroTriggered && !demoMode) {
+      updateCountdown();
+    }
+  }, 200);
+
+  updateCountdown();
+
+  console.log('%c🎬 电影贺卡已启动 | Three.js r160 | 粒子预算: ' + PARTICLE_BUDGET,
+    'color: #d4af7a; font-family: serif; font-size: 13px;');
+  </script>
+</body>
+</html>
