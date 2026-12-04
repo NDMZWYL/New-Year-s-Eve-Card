@@ -1,0 +1,3679 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>午夜将至 · 温柔奔赴新岁</title>
+
+<!--
+═══════════════════════════════════════════════════════════════════════
+  使用说明
+═══════════════════════════════════════════════════════════════════════
+  1. 本文件为单文件跨年动态贺卡，直接双击在浏览器中打开即可运行。
+  2. 跨年目标时间自动计算为「下一个元旦零点」，无需手动设置。
+  3. 【新增】右侧“演示模式”开关：
+     · 开启后忽略真实天数，从 3 秒开始播放完整零点动画（烟花高潮 +
+       礼盒开盖 + 祝福文案），用于快速预览效果。
+     · 关闭后恢复真实跨年倒计时，不影响正常使用。
+  4. 默认静音。点击右上角静音图标可开启/关闭烟花音效。
+     内置的钢琴氛围乐已移除：只保留烟花爆响与零点低频，
+     需要背景音乐请在右侧面板里自行选择本地音频文件。
+  5. 点击画面任意位置可手动发射烟花；移动端触摸同样支持。
+  6. 配色、文案、粒子数量集中在 JS 开头的 CONFIG 对象中。
+  7. 技术栈：Three.js r160（CDN）、Web Audio API 实时合成音频。
+     粒子物理：欧拉积分 + 重力 + 空气阻力。
+     烟花是两层叠加渲染 ——
+       · 火花头（Points）：2~6px 的锐利亮点，核心过曝成白、外圈留色相；
+       · 拖尾（LineSegments）：沿速度方向拉出的细线，尾端透明收尖。
+     这两者合起来才是「火星 + 余痕」，而不是一团互相叠加的模糊圆盘。
+  8. 后期链：RenderPass → UnrealBloomPass（半分辨率）→ 自定义
+     ShaderPass（暗角 + 电影调色 + 胶片颗粒）。Bloom 强度 0.52，
+     避免廉价过曝。[reference:1]
+  9. 零点终局：倒计时行翻出后接上「0 秒」，与上方标签连读为
+     「距离 20XX 还有 0 秒」，下方浮现 HAPPY NEW YEAR。
+     （旧版这里重复显示一个大大的年份，与标签语义打架。）
+ 10. 性能策略（详见文内注释）：
+     · 不用 backdrop-filter —— 背景是实时 canvas，模糊无法缓存；
+     · Bloom 半分辨率渲染，填充量降到 1/4；
+     · 像素比按「总像素预算」反推，4K / Retina 不会爆缓冲区；
+     · 粒子用紧凑活动表，只遍历存活粒子，阻力因子按档位缓存；
+     · 爆炸阶段零对象分配，消除 GC 尖峰；
+     · CSS 动画只用 transform / opacity；
+     · 帧率低于 45fps 自动四级降级（满效 → 均衡 → 省电 → 保底）。
+═══════════════════════════════════════════════════════════════════════
+-->
+
+<style>
+  /* ============================================================
+     全局重置 & 电影画幅
+     ============================================================ */
+  *, *::before, *::after {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  :root {
+    --ink: #0a0e17;
+    --champagne: #d4af7a;
+    --champagne-soft: #e8c99b;
+    --rose: #c9938e;
+    --ice: #a8c8d8;
+    --text-primary: #f2ece3;
+    --text-secondary: rgba(242, 236, 227, 0.62);
+    --serif: "Cormorant Garamond", Georgia, "Times New Roman", "Songti SC", serif;
+    --sans: "Helvetica Neue", -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #05080f;
+    color: var(--text-primary);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* 2.39:1 电影黑边 */
+  .letterbox {
+    position: fixed;
+    left: 0;
+    width: 100%;
+    height: 0;
+    background: #000;
+    z-index: 90;
+    pointer-events: none;
+    transition: height 0.8s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .letterbox.top { top: 0; }
+  .letterbox.bottom { bottom: 0; }
+
+  #webgl {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    z-index: 1;
+  }
+
+  /* ────────────────────────────────────────────────────────────
+     性能说明：此处原先有一层全屏 #grain-overlay（mix-blend-mode: overlay）
+     和一层全屏 #vignette。两者都在实时 canvas 之上做整屏合成，
+     每帧都要回读整张画布，且颗粒与 shader 内的颗粒完全重复。
+     现已移除：暗角与颗粒统一由 CinematicShader 一次性完成，
+     省掉两层全屏合成，画面观感不变。
+     ──────────────────────────────────────────────────────────── */
+
+  /* 闪白转场遮罩 */
+  #flash {
+    position: fixed;
+    inset: 0;
+    z-index: 85;
+    background: #fff;
+    opacity: 0;
+    pointer-events: none;
+    will-change: opacity;
+  }
+
+  /* ============================================================
+     UI 层
+     ============================================================ */
+  #ui-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* ---------- 倒计时容器 ---------- */
+  #countdown-container {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: clamp(16px, 2.6vh, 30px);
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+    transition: opacity 2.4s cubic-bezier(0.22, 1, 0.36, 1),
+                transform 2.4s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: opacity, transform;
+  }
+  #countdown-container.visible {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  #countdown-container.final {
+    transform: scale(1.045);
+    transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 2.4s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #countdown-container.final .countdown-num {
+    text-shadow:
+      0 0 18px rgba(212, 175, 122, 0.35),
+      0 0 46px rgba(212, 175, 122, 0.18),
+      0 0 90px rgba(212, 175, 122, 0.08);
+  }
+
+  /* ────────────────────────────────────────────────────────────
+     磨砂玻璃：不用 backdrop-filter
+     backdrop-filter 会实时采样并模糊「元素背后已绘制的像素」。
+     背景是每帧变化的 WebGL 画布，等于每帧强制重算一次高斯模糊，
+     这是本页最大的掉帧来源。
+     这里改用「多层渐变 + 内发光 + 静态细噪点」模拟同一质感：
+     只在首次绘制时算一次，之后被合成器缓存，运行期成本为 0。
+     ──────────────────────────────────────────────────────────── */
+  .countdown-glass {
+    position: relative;
+    /* 底部内边距刻意小于顶部：尾行 HAPPY NEW YEAR 在零点前虽然透明，
+       但仍在文档流里占位。这里扣掉它的高度，避免静止状态显得下重上轻。 */
+    /* 上下内边距是卡片高度的大头，收到一半左右 */
+    padding: clamp(18px, 3.2vw, 34px) clamp(32px, 7vw, 76px) clamp(12px, 2vw, 20px);
+    border-radius: 22px;
+    overflow: hidden;
+    background-color: rgba(9, 14, 25, 0.52);
+    background-image:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E"),
+      radial-gradient(120% 150% at 50% -10%, rgba(52, 70, 108, 0.30) 0%, rgba(16, 23, 40, 0.20) 48%, rgba(8, 12, 22, 0.10) 100%);
+    background-repeat: repeat, no-repeat;
+    border: 1px solid rgba(212, 175, 122, 0.17);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.025) inset,
+      0 1px 0 rgba(255, 255, 255, 0.06) inset,
+      0 -1px 0 rgba(0, 0, 0, 0.35) inset,
+      0 24px 80px rgba(0, 0, 0, 0.52),
+      0 0 90px rgba(212, 175, 122, 0.05);
+  }
+  /* 顶部一道极细高光，替代原来靠模糊产生的玻璃边缘感 */
+  .countdown-glass::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 12%;
+    right: 12%;
+    height: 1px;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      rgba(255, 255, 255, 0.20) 22%,
+      rgba(232, 201, 155, 0.30) 50%,
+      rgba(255, 255, 255, 0.20) 78%,
+      transparent
+    );
+    pointer-events: none;
+  }
+
+  .countdown-label {
+    text-align: center;
+    font-family: var(--serif);
+    font-size: clamp(11px, 1.5vw, 15px);
+    font-weight: 400;
+    letter-spacing: 0.38em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+    margin-bottom: clamp(5px, 1vh, 5px);
+    line-height: 1.0;
+    white-space: nowrap;
+    /* 去掉背景模糊后，靠一层极淡的暗投影保证文字在烟花前依然可读。
+       静态阴影只栅格化一次，不产生逐帧成本。 */
+    text-shadow: 0 1px 14px rgba(3, 6, 12, 0.95), 0 0 4px rgba(3, 6, 12, 0.8);
+  }
+  .countdown-label .year {
+    color: var(--champagne-soft);
+    font-weight: 500;
+    /* 年份单独放大，成为标签里的视觉重音 */
+    font-size: 2.5em;
+    line-height: 1;
+    margin: 0 0.04em;
+    text-shadow: 0 0 20px rgba(212, 175, 122, 0.30);
+  }
+
+  .countdown-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    gap: clamp(18px, 4.2vw, 46px);
+  }
+
+  .countdown-unit {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: clamp(6px, 1vh, 10px);
+    min-width: clamp(46px, 6.4vw, 82px);
+  }
+
+  .countdown-num {
+    font-family: var(--serif);
+    font-size: clamp(38px, 7.8vw, 86px);
+    font-weight: 300;
+    line-height: 1;
+    letter-spacing: 0.04em;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    text-shadow:
+      0 0 14px rgba(212, 175, 122, 0.18),
+      0 0 38px rgba(212, 175, 122, 0.08);
+    transition: text-shadow 0.6s ease;
+  }
+
+  .countdown-label-small {
+    font-family: var(--sans);
+    font-size: clamp(9px, 1.1vw, 12px);
+    font-weight: 400;
+    letter-spacing: 0.28em;
+    text-transform: uppercase;
+    color: rgba(242, 236, 227, 0.42);
+  }
+
+  .countdown-sep {
+    font-family: var(--serif);
+    font-size: clamp(28px, 5.2vw, 62px);
+    font-weight: 300;
+    color: rgba(212, 175, 122, 0.22);
+    align-self: flex-start;
+    margin-top: clamp(4px, 0.8vh, 8px);
+    user-select: none;
+  }
+
+  /* ============================================================
+     零点翻转区
+     结构：行与「0 秒」放在同一个 grid 单元格里，
+     翻转时互不撑开布局，因此不会产生跳动。
+     ============================================================ */
+  .countdown-stage {
+    position: relative;
+    display: grid;
+    place-items: center;
+    perspective: 1400px;
+    perspective-origin: 50% 50%;
+  }
+  .countdown-stage > * {
+    grid-area: 1 / 1;
+    transform-origin: center center;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+  }
+
+  #countdown-row-wrap {
+    transform-origin: center center;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+    transition: opacity 0.8s ease, transform 0.8s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #countdown-container.flipped #countdown-row-wrap {
+    opacity: 0;
+    transform: rotateX(-90deg);
+  }
+
+  /* 零点后的「0 秒」——顶上的标签仍写着「距离 2027 还有」，
+     所以这里必须落成 0 秒，而不是再重复一个大大的 2027。 */
+  #zero-display {
+    /* 绝对定位：不参与舞台高度计算。
+       否则「0」的 118px 会把倒计时状态的卡片也撑到 118px 高。 */
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 0.16em;
+    opacity: 0;
+    transform: rotateX(90deg);
+    pointer-events: none;
+    transition: opacity 1.1s cubic-bezier(0.22, 1, 0.36, 1),
+                transform 1.1s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #countdown-container.flipped #zero-display {
+    opacity: 1;
+    transform: rotateX(0deg);
+  }
+
+  .zero-num {
+    font-family: var(--serif);
+    font-size: clamp(52px, 11vw, 118px);
+    font-weight: 300;
+    line-height: 1;
+    letter-spacing: 0.04em;
+    color: var(--champagne-soft);
+    font-variant-numeric: tabular-nums;
+    text-shadow:
+      0 0 20px rgba(212, 175, 122, 0.38),
+      0 0 58px rgba(212, 175, 122, 0.16);
+  }
+  .zero-unit {
+    font-family: var(--serif);
+    font-size: clamp(13px, 1.9vw, 21px);
+    font-weight: 400;
+    letter-spacing: 0.22em;
+    color: rgba(242, 236, 227, 0.56);
+    text-indent: 0.22em;
+  }
+
+  /* 零点后浮现的尾行 */
+  .countdown-tail {
+    margin-top: clamp(6px, 1vh, 10px);
+    text-align: center;
+    font-family: var(--serif);
+    font-size: clamp(11px, 1.5vw, 16px);
+    font-weight: 400;
+    letter-spacing: 0.42em;
+    text-indent: 0.42em;
+    text-transform: uppercase;
+    color: rgba(232, 201, 155, 0.82);
+    opacity: 0;
+    transform: translateY(7px);
+    transition: opacity 1.5s cubic-bezier(0.22, 1, 0.36, 1) 0.32s,
+                transform 1.5s cubic-bezier(0.22, 1, 0.36, 1) 0.32s;
+  }
+  #countdown-container.flipped .countdown-tail {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  /* ---------- 祝福贺卡层 ---------- */
+  #greeting-card {
+    position: absolute;
+    left: 50%;
+    /* 抬高一点，避免贺卡下沿被 2.39:1 的黑边压住 */
+    bottom: clamp(10%, 15vh, 19%);
+    transform: translateX(-50%) translateY(18px);
+    width: min(640px, 86vw);
+    padding: clamp(22px, 3.6vw, 40px) clamp(26px, 4.8vw, 52px);
+    border-radius: 18px;
+    /* 同 .countdown-glass：静态叠层替代 backdrop-filter */
+    background-color: rgba(10, 16, 28, 0.54);
+    background-image:
+      radial-gradient(120% 160% at 50% -20%, rgba(46, 62, 96, 0.26) 0%, rgba(14, 20, 34, 0.18) 55%, rgba(8, 12, 22, 0.10) 100%);
+    border: 1px solid rgba(212, 175, 122, 0.24);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.02) inset,
+      0 1px 0 rgba(255, 255, 255, 0.05) inset,
+      0 24px 80px rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 2s cubic-bezier(0.22, 1, 0.36, 1),
+                transform 2s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: opacity, transform;
+  }
+  #greeting-card.visible {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+  /* 呼吸光晕：用伪元素做 opacity 动画，而不是反复重绘 box-shadow
+     （box-shadow 的模糊无法留在合成线程，每次变化都要重新栅格化） */
+  #greeting-card::after {
+    content: '';
+    position: absolute;
+    inset: -1px;
+    border-radius: inherit;
+    pointer-events: none;
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.03) inset,
+      0 0 110px rgba(212, 175, 122, 0.16);
+    opacity: 0;
+    transition: opacity 1.6s ease;
+  }
+  #greeting-card.breathe::after {
+    opacity: 1;
+  }
+
+  .greeting-main {
+    font-family: var(--serif);
+    font-size: clamp(17px, 2.2vw, 24px);
+    font-weight: 300;
+    line-height: 1.85;
+    letter-spacing: 0.06em;
+    color: var(--text-primary);
+    text-align: center;
+    min-height: 2em;
+  }
+
+  .greeting-sign {
+    margin-top: clamp(14px, 2.2vh, 22px);
+    font-family: var(--sans);
+    font-size: clamp(10px, 1.2vw, 13px);
+    font-weight: 300;
+    letter-spacing: 0.24em;
+    color: var(--text-secondary);
+    text-align: right;
+    opacity: 0;
+    transition: opacity 1.6s ease;
+  }
+  .greeting-sign.visible {
+    opacity: 1;
+  }
+
+  .type-cursor {
+    display: inline-block;
+    width: 1px;
+    height: 1.1em;
+    margin-left: 2px;
+    background: var(--champagne-soft);
+    vertical-align: text-bottom;
+    opacity: 0;
+    animation: cursorBlink 1.2s step-end infinite;
+  }
+  .type-cursor.active {
+    opacity: 0.7;
+  }
+  @keyframes cursorBlink {
+    0%, 100% { opacity: 0.7; }
+    50% { opacity: 0; }
+  }
+
+  /* ============================================================
+     右侧演示模式开关（极简，与静音按钮同一视觉语言）
+     ============================================================ */
+  #demo-toggle-wrap {
+    position: fixed;
+    right: max(20px, env(safe-area-inset-right));
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 95;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    pointer-events: auto;
+  }
+
+  #demo-toggle {
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    border: 1px solid rgba(212, 175, 122, 0.22);
+    background: rgba(10, 15, 28, 0.58);
+    cursor: pointer;
+    position: relative;
+    padding: 0;
+    outline: none;
+    transition: border-color 0.4s ease, background 0.4s ease;
+  }
+  #demo-toggle::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgba(242, 236, 227, 0.55);
+    transition: transform 0.32s cubic-bezier(0.4, 1.4, 0.2, 1),
+                background 0.32s ease;
+  }
+  #demo-toggle[aria-checked="true"] {
+    border-color: rgba(212, 175, 122, 0.6);
+    background: rgba(212, 175, 122, 0.18);
+  }
+  #demo-toggle[aria-checked="true"]::after {
+    transform: translateX(20px);
+    background: var(--champagne-soft);
+    box-shadow: 0 0 8px rgba(212, 175, 122, 0.5);
+  }
+
+  #demo-label {
+    font-family: var(--sans);
+    font-size: 9px;
+    font-weight: 400;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: rgba(242, 236, 227, 0.35);
+    white-space: nowrap;
+    transition: color 0.3s ease;
+  }
+  #demo-toggle[aria-checked="true"] + #demo-label {
+    color: var(--champagne-soft);
+  }
+
+  /* ---------- 右上角静音按钮 ---------- */
+  #mute-btn {
+    position: fixed;
+    top: max(20px, env(safe-area-inset-top));
+    right: max(20px, env(safe-area-inset-right));
+    z-index: 95;
+    width: 42px;
+    height: 42px;
+    border-radius: 50%;
+    border: 1px solid rgba(212, 175, 122, 0.2);
+    background: rgba(10, 15, 28, 0.58);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    outline: none;
+    transition: border-color 0.4s ease, background 0.4s ease, transform 0.2s ease;
+    pointer-events: auto;
+  }
+  #mute-btn:hover {
+    border-color: rgba(212, 175, 122, 0.45);
+    background: rgba(18, 26, 44, 0.6);
+  }
+  #mute-btn:active {
+    transform: scale(0.94);
+  }
+  #mute-btn svg {
+    width: 18px;
+    height: 18px;
+    stroke: rgba(242, 236, 227, 0.75);
+    fill: none;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: stroke 0.3s ease;
+  }
+  #mute-btn:hover svg {
+    stroke: var(--champagne-soft);
+  }
+  #mute-btn .icon-unmuted { display: none; }
+  #mute-btn.unmuted .icon-muted { display: none; }
+  #mute-btn.unmuted .icon-unmuted { display: block; }
+
+  /* ============================================================
+     背景切换（深夜 / 极光 / 银河）
+     三个互斥选项做成竖排胶囊，左侧对称于右侧的「快进」开关。
+     ============================================================ */
+  #bg-switch {
+    position: fixed;
+    left: max(20px, env(safe-area-inset-left));
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 95;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: auto;
+  }
+  .bg-opt {
+    appearance: none;
+    -webkit-appearance: none;
+    padding: 7px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(212, 175, 122, 0.16);
+    background: rgba(10, 15, 28, 0.5);
+    color: rgba(242, 236, 227, 0.46);
+    font-family: var(--serif);
+    font-size: 11px;
+    font-weight: 400;
+    letter-spacing: 0.2em;
+    text-indent: 0.2em;
+    white-space: nowrap;
+    cursor: pointer;
+    outline: none;
+    transition: color 0.45s ease, border-color 0.45s ease, background 0.45s ease;
+  }
+  .bg-opt:hover {
+    color: rgba(242, 236, 227, 0.78);
+    border-color: rgba(212, 175, 122, 0.34);
+  }
+  .bg-opt.is-active {
+    color: var(--champagne-soft);
+    border-color: rgba(212, 175, 122, 0.55);
+    background: rgba(212, 175, 122, 0.12);
+    box-shadow: 0 0 18px rgba(212, 175, 122, 0.10);
+  }
+
+  /* ============================================================
+     响应式
+     ============================================================ */
+  @media (max-aspect-ratio: 1/1) {
+    .letterbox { display: none; }
+    #countdown-container { transform: translateY(0) scale(0.92); }
+    #countdown-container.visible { transform: translateY(0) scale(1); }
+    #countdown-container.final { transform: scale(1.02); }
+    .countdown-row { gap: clamp(10px, 3vw, 22px); }
+    .countdown-unit { min-width: clamp(38px, 11vw, 60px); }
+    #greeting-card { bottom: 6%; }
+    #demo-toggle-wrap {
+      right: 14px;
+      top: auto;
+      bottom: 100px;
+      transform: none;
+    }
+    #bg-switch {
+      left: 14px;
+      top: auto;
+      bottom: 96px;
+      transform: none;
+      flex-direction: row;
+      gap: 6px;
+    }
+    .bg-opt {
+      padding: 6px 11px;
+      font-size: 10px;
+      letter-spacing: 0.14em;
+      text-indent: 0.14em;
+    }
+  }
+
+  @media (max-height: 520px) {
+    .countdown-glass { padding: 18px 24px; }
+    .countdown-num { font-size: clamp(28px, 6vh, 48px); }
+    #greeting-card { padding: 14px 20px; }
+    .greeting-main { font-size: clamp(13px, 2.2vh, 17px); }
+    #demo-toggle-wrap { bottom: 80px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+
+  /* ============================================================
+     自定义设置面板（音乐 / 照片 / 祝福语）
+     ============================================================ */
+  #gear-btn {
+    position: fixed;
+    top: max(20px, env(safe-area-inset-top));
+    right: max(74px, calc(env(safe-area-inset-right) + 54px));
+    z-index: 96;
+    width: 42px;
+    height: 42px;
+    border-radius: 50%;
+    border: 1px solid rgba(212, 175, 122, 0.2);
+    background: rgba(10, 15, 28, 0.58);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    outline: none;
+    transition: border-color 0.4s ease, background 0.4s ease, transform 0.2s ease;
+    pointer-events: auto;
+    color: rgba(242, 236, 227, 0.75);
+    font-size: 18px;
+  }
+  #gear-btn:hover { border-color: rgba(212, 175, 122, 0.45); background: rgba(18, 26, 44, 0.6); }
+  #gear-btn:active { transform: scale(0.94); }
+
+  #setup-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 110;
+    background: rgba(4, 7, 13, 0.66);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.35s ease;
+  }
+  #setup-scrim.open { opacity: 1; pointer-events: auto; }
+
+  #setup-panel {
+    position: fixed;
+    top: 0;
+    right: 0;
+    height: 100%;
+    width: min(340px, 88vw);
+    z-index: 111;
+    background-color: rgba(9, 14, 26, 0.94);
+    background-image:
+      linear-gradient(180deg, rgba(26, 36, 58, 0.55) 0%, rgba(9, 14, 26, 0.2) 42%, rgba(6, 9, 17, 0.5) 100%);
+    border-left: 1px solid rgba(212, 175, 122, 0.18);
+    box-shadow: -24px 0 80px rgba(0, 0, 0, 0.5);
+    transform: translateX(105%);
+    transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+    display: flex;
+    flex-direction: column;
+    padding: 22px 20px 28px;
+    overflow-y: auto;
+    pointer-events: auto;
+  }
+  #setup-panel.open { transform: translateX(0); }
+
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+  }
+  .panel-head h2 {
+    font-family: var(--serif);
+    font-weight: 500;
+    font-size: 19px;
+    letter-spacing: 0.12em;
+    color: var(--text-primary);
+  }
+  #panel-close {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: 1px solid rgba(212, 175, 122, 0.25);
+    background: transparent;
+    color: rgba(242, 236, 227, 0.7);
+    font-size: 18px;
+    cursor: pointer;
+    line-height: 1;
+  }
+  #panel-close:hover { background: rgba(212, 175, 122, 0.14); }
+
+  .panel-section { margin-bottom: 22px; }
+  .panel-section > .section-title {
+    font-family: var(--sans);
+    font-size: 11px;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: var(--champagne-soft);
+    margin-bottom: 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .panel-section > .section-title::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: rgba(212, 175, 122, 0.18);
+  }
+
+  .row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .row label.row-label {
+    font-size: 13px;
+    color: var(--text-secondary);
+    flex: 1;
+  }
+
+  .file-btn {
+    width: 100%;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(212, 175, 122, 0.28);
+    background: rgba(212, 175, 122, 0.08);
+    color: var(--text-primary);
+    font-family: var(--sans);
+    font-size: 13px;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: background 0.25s ease, border-color 0.25s ease;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .file-btn:hover { background: rgba(212, 175, 122, 0.16); }
+  .file-btn.selected { border-color: rgba(212, 175, 122, 0.55); color: var(--champagne-soft); }
+
+  /* 开关 */
+  .switch { position: relative; width: 40px; height: 22px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch .track {
+    position: absolute; inset: 0;
+    border-radius: 12px;
+    border: 1px solid rgba(212, 175, 122, 0.25);
+    background: rgba(10, 15, 28, 0.5);
+    transition: background 0.3s ease, border-color 0.3s ease;
+    cursor: pointer;
+  }
+  .switch .track::after {
+    content: '';
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 16px; height: 16px;
+    border-radius: 50%;
+    background: rgba(242, 236, 227, 0.55);
+    transition: transform 0.3s cubic-bezier(0.4, 1.4, 0.2, 1), background 0.3s ease;
+  }
+  .switch input:checked + .track {
+    border-color: rgba(212, 175, 122, 0.6);
+    background: rgba(212, 175, 122, 0.2);
+  }
+  .switch input:checked + .track::after {
+    transform: translateX(18px);
+    background: var(--champagne-soft);
+    box-shadow: 0 0 8px rgba(212, 175, 122, 0.5);
+  }
+
+  /* 祝福语列表 */
+  #bless-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+  .bless-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.03);
+  }
+  .bless-item .bless-body { flex: 1; min-width: 0; }
+  .bless-item .bless-main {
+    font-family: var(--serif);
+    font-size: 14px;
+    color: var(--text-primary);
+    line-height: 1.5;
+    word-break: break-word;
+  }
+  .bless-item .bless-sign {
+    margin-top: 4px;
+    font-size: 11px;
+    letter-spacing: 0.12em;
+    color: var(--text-secondary);
+    word-break: break-word;
+  }
+  .bless-item .bless-tag {
+    flex: none;
+    font-size: 10px;
+    letter-spacing: 0.14em;
+    color: rgba(212, 175, 122, 0.7);
+    border: 1px solid rgba(212, 175, 122, 0.25);
+    border-radius: 6px;
+    padding: 2px 6px;
+    margin-top: 2px;
+  }
+  .bless-del {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    border: 1px solid rgba(201, 147, 142, 0.3);
+    background: transparent;
+    color: #c9938e;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+  }
+  .bless-del:hover { background: rgba(201, 147, 142, 0.16); }
+
+  .bless-inputs { display: flex; flex-direction: column; gap: 8px; }
+  .bless-inputs input {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+    font-family: var(--sans);
+    font-size: 13px;
+    outline: none;
+  }
+  .bless-inputs input::placeholder { color: rgba(242, 236, 227, 0.35); }
+  .bless-inputs input:focus { border-color: rgba(212, 175, 122, 0.5); }
+
+  .btn-primary {
+    width: 100%;
+    margin-top: 10px;
+    padding: 11px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(212, 175, 122, 0.4);
+    background: linear-gradient(135deg, rgba(212, 175, 122, 0.22), rgba(212, 175, 122, 0.1));
+    color: var(--champagne-soft);
+    font-family: var(--sans);
+    font-size: 13px;
+    letter-spacing: 0.16em;
+    cursor: pointer;
+    transition: background 0.25s ease;
+  }
+  .btn-primary:hover { background: rgba(212, 175, 122, 0.28); }
+  .btn-ghost {
+    width: 100%;
+    margin-top: 8px;
+    padding: 9px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(201, 147, 142, 0.3);
+    background: transparent;
+    color: #c9938e;
+    font-size: 12px;
+    letter-spacing: 0.12em;
+    cursor: pointer;
+  }
+  .btn-ghost:hover { background: rgba(201, 147, 142, 0.12); }
+
+  .panel-hint {
+    font-size: 11px;
+    line-height: 1.7;
+    color: var(--text-secondary);
+    margin-top: 8px;
+  }
+
+  /* ---------- 漂浮照片层 ---------- */
+  #photo-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    pointer-events: none;
+  }
+  #photo-layer.has-photos { pointer-events: none; }
+  .photo-card {
+    position: absolute;
+    width: clamp(96px, 16vw, 150px);
+    border-radius: 10px;
+    padding: 6px 6px 8px;
+    background: rgba(14, 20, 34, 0.9);
+    border: 1px solid rgba(212, 175, 122, 0.28);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+    cursor: zoom-in;
+    pointer-events: auto;
+    /* 只在出现时动一次，之后彻底静止。
+       原来是 6s 无限循环的上下浮动，6 张照片相位错开、各自漂浮，
+       整层一直在晃 —— 观感上就是「一直上下震颤」。
+       现在改成入场动画：从下方轻轻浮起 + 淡入，落位后不再动。 */
+    opacity: 0;
+    transform: translateY(16px) scale(0.94);
+    animation: photoIn 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1),
+                box-shadow 0.35s ease;
+  }
+  /* 入场结束立刻摘掉动画。
+     animation-fill-mode: forwards 会永久接管 transform，
+     那样下面的 :hover 位移就永远不会生效了。 */
+  .photo-card.settled {
+    animation: none;
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  .photo-card:hover {
+    transform: translateY(-6px) scale(1.04);
+    box-shadow: 0 18px 50px rgba(212, 175, 122, 0.2);
+  }
+  .photo-card img {
+    width: 100%;
+    display: block;
+    border-radius: 6px;
+    object-fit: cover;
+    aspect-ratio: 1 / 1;
+  }
+  @keyframes photoIn {
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  /* ---------- 照片灯箱 ---------- */
+  #photo-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 400;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.9);
+    opacity: 0;
+    transition: opacity 0.3s ease;
+    cursor: zoom-out;
+  }
+  #photo-lightbox.active { opacity: 1; }
+  #photo-lightbox img {
+    max-width: 78vw;
+    max-height: 78vh;
+    width: auto;
+    height: auto;
+    border-radius: 8px;
+    box-shadow: 0 0 80px rgba(212, 175, 122, 0.25), 0 0 24px rgba(0, 0, 0, 0.8);
+    transform: scale(0.92);
+    transition: transform 0.3s ease;
+  }
+  #photo-lightbox.active img { transform: scale(1); }
+  #lightbox-close {
+    position: absolute;
+    top: 20px;
+    right: 20px;
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    background: rgba(20, 30, 50, 0.75);
+    border: 1px solid rgba(212, 175, 122, 0.45);
+    color: #cfe4ff;
+    font-size: 26px;
+    line-height: 1;
+    cursor: pointer;
+    z-index: 401;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  #lightbox-close:hover { background: rgba(212, 175, 122, 0.25); color: #fff; }
+</style>
+</head>
+<body>
+
+  <div class="letterbox top" id="letterbox-top"></div>
+  <div class="letterbox bottom" id="letterbox-bottom"></div>
+
+  <canvas id="webgl"></canvas>
+
+  <div id="flash"></div>
+
+  <!-- UI 层 -->
+  <div id="ui-layer">
+    <div id="countdown-container">
+      <div class="countdown-glass">
+        <div class="countdown-label">
+          距离 <span class="year" id="target-year-label">2027</span> 还有
+        </div>
+
+        <div class="countdown-stage">
+          <div id="countdown-row-wrap">
+            <div class="countdown-row" id="countdown-row">
+              <div class="countdown-unit">
+                <span class="countdown-num" id="days">00</span>
+                <span class="countdown-label-small">天</span>
+              </div>
+              <div class="countdown-sep">·</div>
+              <div class="countdown-unit">
+                <span class="countdown-num" id="hours">00</span>
+                <span class="countdown-label-small">时</span>
+              </div>
+              <div class="countdown-sep">·</div>
+              <div class="countdown-unit">
+                <span class="countdown-num" id="minutes">00</span>
+                <span class="countdown-label-small">分</span>
+              </div>
+              <div class="countdown-sep">·</div>
+              <div class="countdown-unit">
+                <span class="countdown-num" id="seconds">00</span>
+                <span class="countdown-label-small">秒</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 零点后：接上标签读作「距离 2027 还有 0 秒」 -->
+          <div id="zero-display" aria-hidden="true">
+            <span class="zero-num" id="zero-num">0</span>
+            <span class="zero-unit">秒</span>
+          </div>
+        </div>
+
+        <div class="countdown-tail" id="countdown-tail">Happy New Year</div>
+      </div>
+    </div>
+
+    <div id="greeting-card">
+      <div class="greeting-main">
+        <span id="greeting-text"></span><span class="type-cursor" id="type-cursor"></span>
+      </div>
+      <div class="greeting-sign" id="greeting-sign"></div>
+    </div>
+  </div>
+
+  <!-- 左侧背景切换 -->
+  <div id="bg-switch" role="radiogroup" aria-label="背景">
+    <button class="bg-opt is-active" data-bg="night"  role="radio" aria-checked="true">深夜</button>
+    <button class="bg-opt" data-bg="aurora" role="radio" aria-checked="false">极光</button>
+    <button class="bg-opt" data-bg="galaxy" role="radio" aria-checked="false">银河</button>
+  </div>
+
+  <!-- 右侧演示模式开关 -->
+  <div id="demo-toggle-wrap">
+    <button id="demo-toggle" role="switch" aria-checked="false" aria-label="演示模式"></button>
+    <span id="demo-label">快进</span>
+  </div>
+
+  <!-- 静音按钮 -->
+  <button id="mute-btn" aria-label="切换声音" title="切换声音">
+    <svg class="icon-muted" viewBox="0 0 24 24" aria-hidden="true">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+      <line x1="23" y1="9" x2="17" y2="15"></line>
+      <line x1="17" y1="9" x2="23" y2="15"></line>
+    </svg>
+    <svg class="icon-unmuted" viewBox="0 0 24 24" aria-hidden="true">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+    </svg>
+  </button>
+
+  <!-- 设置（齿轮）按钮 -->
+  <button id="gear-btn" aria-label="自定义设置" title="音乐 / 照片 / 祝福语">⚙</button>
+
+  <!-- 照片漂浮层 -->
+  <div id="photo-layer"></div>
+
+  <!-- 照片灯箱 -->
+  <div id="photo-lightbox" role="dialog" aria-modal="true" aria-label="照片查看">
+    <button id="lightbox-close" aria-label="关闭" title="关闭 (ESC)">×</button>
+    <img id="lightbox-image" alt="照片">
+  </div>
+
+  <!-- 面板遮罩 -->
+  <div id="setup-scrim"></div>
+
+  <!-- 自定义设置面板 -->
+  <aside id="setup-panel" aria-label="自定义设置">
+    <div class="panel-head">
+      <h2>贺卡自定义</h2>
+      <button id="panel-close" aria-label="关闭面板">×</button>
+    </div>
+
+    <!-- 音乐 -->
+    <section class="panel-section">
+      <div class="section-title">背景音乐</div>
+      <button class="file-btn" id="musicBtn">选择音频文件（不选则只有烟花音效）</button>
+      <input type="file" id="musicInput" accept="audio/*" style="display:none;">
+      <div class="row" style="margin-top:12px;">
+        <label class="row-label" for="musicToggle">播放自定义音乐</label>
+        <label class="switch">
+          <input type="checkbox" id="musicToggle" checked>
+          <span class="track"></span>
+        </label>
+      </div>
+    </section>
+
+    <!-- 照片 -->
+    <section class="panel-section">
+      <div class="section-title">照片</div>
+      <button class="file-btn" id="photoBtn">选择图片（可多选）</button>
+      <input type="file" id="photoInput" accept="image/*" multiple style="display:none;">
+      <div class="row" style="margin-top:12px;">
+        <label class="row-label" for="photoToggle">显示照片</label>
+        <label class="switch">
+          <input type="checkbox" id="photoToggle" checked>
+          <span class="track"></span>
+        </label>
+      </div>
+    </section>
+
+    <!-- 祝福语 -->
+    <section class="panel-section">
+      <div class="section-title">祝福语</div>
+      <div id="bless-list"></div>
+      <div class="bless-inputs">
+        <input type="text" id="bless-main" maxlength="30" placeholder="祝福正文，例如：愿新年胜旧年">
+        <input type="text" id="bless-sign" maxlength="20" placeholder="落款，例如：—— 致亲爱的你">
+      </div>
+      <button class="btn-primary" id="bless-add">＋ 添加祝福语</button>
+      <button class="btn-ghost" id="bless-clear">清空我添加的祝福语</button>
+      <p class="panel-hint">基础祝福语内置在代码中，始终保留、不可删除；你添加的内容仅保存在本次浏览（及本机浏览器）中，不会改动原始祝福。</p>
+    </section>
+  </aside>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <script type="module">
+  import * as THREE from 'three';
+  import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+  import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+  import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+  import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+  /* ============================================================
+     0. 配置中心
+     ============================================================ */
+  const CONFIG = {
+    targetYear: null, // null = 自动计算下一个元旦
+
+    greetings: [
+      { main: '愿新岁温柔，万事顺遂', sign: '—— 致每一个认真生活的人' },
+      { main: '夜色深时，星光更亮', sign: '—— 新年快乐' },
+      { main: '慢慢走，沿途有光', sign: '—— 与温柔相逢' },
+      { main: '所行皆坦途，所盼皆可期', sign: '—— 祝万事称心' },
+      { main: '朝暮与年岁并往，美好与你同航', sign: '—— 新年安康' },
+      { main: '心有暖意，岁岁安澜', sign: '—— 敬平凡也闪光的我们' },
+    ],
+
+    // 界面用的香槟色偏暗，直接拿去做加法混合会发土。
+    // 烟花单独用一组「同色相、更高明度」的颜色，才烧得起来。
+    palette: [
+      new THREE.Color('#ffcf87'), // 亮金
+      new THREE.Color('#fff2df'), // 暖白
+      new THREE.Color('#ffb0a2'), // 玫红
+      new THREE.Color('#a8d8ff'), // 冰蓝
+    ],
+
+    // 粒子池：只决定「同时存活的上限」，不决定每帧遍历量（见活动表）
+    baseParticleBudget: 3200,
+    mobileParticleBudget: 1600,
+
+    // 单次爆炸的粒子上限。有了拖尾之后，少而清晰远比多而糊更好看。
+    baseBurst: 420,
+    mobileBurst: 280,
+
+    shapes: ['willow', 'ring', 'star', 'dandelion'],
+
+    autoFireIntervalMin: 4200,
+    autoFireIntervalMax: 8200,
+
+    climaxDuration: 8000,
+  };
+
+  /* ============================================================
+     1. 基础环境
+     ============================================================ */
+  const canvas = document.getElementById('webgl');
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+                   window.matchMedia('(max-width: 768px)').matches;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ---------- 分辨率预算 ----------
+     单纯按 devicePixelRatio 封顶，会在 Retina / 4K 屏上把绘制缓冲区
+     撑到 5000×3000 以上；Bloom 的 5 级 mip 再乘上去，集成显卡直接跪。
+     这里改成按「总像素预算」反推像素比：无论屏幕多大，
+     后处理链要处理的像素量都有硬上限。 */
+  const PIXEL_BUDGET = isMobile ? 1.35e6 : 3.0e6;
+  const DPR_FLOOR = 0.7;
+  const DPR_CAP = isMobile ? 1.5 : 2;
+  let perfScale = 1; // 性能降级时乘在这个基准上
+
+  function basePixelRatio() {
+    const raw = Math.min(window.devicePixelRatio || 1, DPR_CAP);
+    const area = Math.max(1, window.innerWidth * window.innerHeight);
+    return Math.max(DPR_FLOOR, Math.min(raw, Math.sqrt(PIXEL_BUDGET / area)));
+  }
+
+  function computePixelRatio() {
+    return basePixelRatio() * perfScale;
+  }
+
+  const renderer = new THREE.WebGLRenderer({
+    canvas,
+    antialias: false,
+    alpha: false,
+    powerPreference: 'high-performance',
+    stencil: false,
+  });
+  renderer.setPixelRatio(computePixelRatio());
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 0.92;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#05080f');
+  scene.fog = new THREE.FogExp2('#070b14', 0.012);
+
+  const camera = new THREE.PerspectiveCamera(
+    35,
+    window.innerWidth / window.innerHeight,
+    0.1,
+    220
+  );
+  camera.position.set(0, 2.2, 18);
+  camera.lookAt(0, 2.8, 0);
+
+  const clock = new THREE.Clock();
+  /* ============================================================
+   Tween 管理器（轻量版）
+   礼盒删除后，setSky 的背景平滑过渡仍需要它。
+   ============================================================ */
+   const tweens = [];
+   
+   function addTween(delay, duration, onUpdate, onComplete) {
+    tweens.push({
+    start: performance.now() + delay,
+    duration: Math.max(1, duration),
+    onUpdate,
+    onComplete,
+  });}
+  
+  function updateTweens() {
+  if (tweens.length === 0) return;
+  const now = performance.now();
+  for (let i = tweens.length - 1; i >= 0; i--) {
+    const tw = tweens[i];
+    if (now < tw.start) continue;
+    const t = Math.min(1, (now - tw.start) / tw.duration);
+    tw.onUpdate(t);
+    if (t >= 1) {
+      tweens.splice(i, 1);
+      if (tw.onComplete) tw.onComplete();
+    }}}
+
+  /* ============================================================
+     2. 后期处理链
+        RenderPass → UnrealBloomPass（半分辨率）→ 电影调色 ShaderPass
+        Bloom 强度 0.52，阈值 0.86，克制柔和。[reference:3]
+
+        ★ 半分辨率 Bloom：UnrealBloomPass 内部会建 5 级 mip，
+          每级都做横向 + 纵向两次模糊，等于 10+ 次全屏 pass。
+          Bloom 本身是低频效果，用 0.5 分辨率再拉伸回去肉眼几乎无差，
+          但 GPU 填充量直接降到 1/4。这是帧率提升最明显的一刀。
+          ⚠ EffectComposer.setSize 会用全尺寸回调每个 pass 的 setSize，
+            所以必须在 composer.setSize 之后再压一次 Bloom 尺寸。
+     ============================================================ */
+  const BLOOM_SCALE = isMobile ? 0.45 : 0.5;
+  const BASE_BLOOM_STRENGTH = 0.50;
+
+  /* ⚠ 半分辨率会让「屏幕空间」的模糊半径翻倍。
+     UnrealBloomPass 的 mip 链是按 setSize 传入尺寸的一半建立的，
+     模糊偏移量 invSize = 1/res，单位是「当前 mip 的纹素」。
+     分辨率减半 → 一个纹素覆盖两倍屏幕面积 → 各级光晕宽一倍。
+     1280×720 下半分辨率时，第 5 级 mip 的模糊半径高达约 700px，
+     那不是光晕，是一整片白雾。
+     补偿办法：直接改写 compositeMaterial 的 bloomFactors，
+     把最大那一级的权重归零，只保留紧致的中低层光晕。
+     （bloomFactors 不会被 render() 覆盖，可以安全地一次性设定。） */
+  const BLOOM_RADIUS = 0;
+
+  const composer = new EffectComposer(renderer);
+  composer.setPixelRatio(computePixelRatio());
+  composer.setSize(window.innerWidth, window.innerHeight);
+
+  const renderPass = new RenderPass(scene, camera);
+  composer.addPass(renderPass);
+
+  const bloomPass = new UnrealBloomPass(
+    new THREE.Vector2(
+      Math.max(64, window.innerWidth * BLOOM_SCALE),
+      Math.max(64, window.innerHeight * BLOOM_SCALE)
+    ),
+    BASE_BLOOM_STRENGTH,
+    BLOOM_RADIUS,
+    0.86
+  );
+
+  // 各级 mip 的权重：只让最近两级出力，光晕紧贴火花，不再整屏发白
+  bloomPass.compositeMaterial.uniforms.bloomFactors.value = [1.0, 0.7, 0.34, 0.1, 0.0];
+
+  composer.addPass(bloomPass);
+
+  function applyBloomSize(w, h) {
+    bloomPass.setSize(
+      Math.max(64, Math.round(w * BLOOM_SCALE)),
+      Math.max(64, Math.round(h * BLOOM_SCALE))
+    );
+  }
+
+  const CinematicShader = {
+    uniforms: {
+      tDiffuse: { value: null },
+      uTime: { value: 0 },
+      uResolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+      uGrainIntensity: { value: reducedMotion ? 0.02 : 0.055 },
+    },
+    vertexShader: /* glsl */`
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform sampler2D tDiffuse;
+      uniform float uTime;
+      uniform vec2 uResolution;
+      uniform float uGrainIntensity;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 uv = vUv;
+
+        // 轻微色差。
+        // 注意：这个值直接作用在 uv 上，0.0012 在 1200px 宽的画面里
+        // 等于把 R/B 通道错开 1.4px —— 对几像素大的火星是毁灭性的，
+        // 会让每颗火星都变成彩虹色块。压到 0.00045 才有镜头感而不是脏。
+        float ca = 0.00045;
+        vec3 col;
+        col.r = texture2D(tDiffuse, uv + vec2(ca, 0.0)).r;
+        col.g = texture2D(tDiffuse, uv).g;
+        col.b = texture2D(tDiffuse, uv - vec2(ca, 0.0)).b;
+
+        // 暗角
+        float dist = distance(uv, vec2(0.5));
+        float vignette = smoothstep(0.82, 0.32, dist);
+        col *= vignette;
+
+        // 阴影偏冷蓝，高光偏暖香槟金
+        float luma = dot(col, vec3(0.299, 0.587, 0.114));
+        vec3 shadowTint = vec3(0.86, 0.92, 1.10);
+        vec3 highlightTint = vec3(1.10, 1.03, 0.90);
+        vec3 tint = mix(shadowTint, highlightTint, smoothstep(0.18, 0.82, luma));
+        col *= tint;
+
+        // 静态胶片颗粒，无频闪
+        vec2 grainCoord = uv * uResolution + fract(uTime) * 100.0;
+        float grain = fract(sin(dot(grainCoord, vec2(12.9898, 78.233))) * 43758.5453);
+        col += (grain - 0.5) * uGrainIntensity;
+
+        col = min(col, vec3(1.0));
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  };
+
+  const cinematicPass = new ShaderPass(CinematicShader);
+  cinematicPass.renderToScreen = true;
+  composer.addPass(cinematicPass);
+
+  /* ============================================================
+     3. 场景层：星野 / 大气辉光
+
+     ★ 这一版把「城市剪影」整段删掉了。
+     楼体的硬边会在画面下半部切出一条条黑柱，把极光、银河压成背景板，
+     也把烟花炸开后的空间纵深彻底堵死。现在只剩天空 + 地面微光 + 烟花，
+     构图交给光本身，画面才干净。
+
+     色彩参考的是真实长曝光作品的色彩关系（不是调色盘里的高饱和）：
+     · 极光  557.7nm 氧原子的翠绿是主色，向上过渡到氮的紫红；
+             底缘有一条比帘幕本身更亮的「赤口」，边缘锐、上方柔；
+     · 银河  银心偏暖（约 4000K 的米白），外围星野偏冷蓝，
+             尘埃带把它切成明暗相间的条纹；
+     · 深夜  Bortle 2 级天顶接近纯黑蓝，只有地平线被散射抬起来一层光。
+     ============================================================ */
+  const starGeometry = new THREE.BufferGeometry();
+  const starCount = isMobile ? 1500 : 3600;
+  const starPositions = new Float32Array(starCount * 3);
+  const starSizes = new Float32Array(starCount);
+  const starPhases = new Float32Array(starCount);
+  const starColors = new Float32Array(starCount * 3);
+
+  for (let i = 0; i < starCount; i++) {
+    // 半球壳分布：半径拉开，近的亮远的暗，才有纵深
+    const r = 72 + Math.random() * 52;
+    const theta = Math.random() * Math.PI * 2;
+    const cosPhi = Math.pow(Math.random(), 0.85); // 0 = 天顶
+    const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
+
+    starPositions[i * 3] = Math.cos(theta) * sinPhi * r;
+    starPositions[i * 3 + 1] = cosPhi * r * 0.78 + 4; // 压扁，天顶不会过密
+    starPositions[i * 3 + 2] = Math.sin(theta) * sinPhi * r - 12;
+
+    // 星等：暗星占绝大多数，亮星是少数。
+    // 均匀分布会变成「撒了一把盐」，幂律才像真的星空。
+    const mag = Math.pow(Math.random(), 2.6);
+    starSizes[i] = 0.30 + mag * 2.05;
+    starPhases[i] = Math.random() * Math.PI * 2;
+
+    // 色温：冷白为主，少量暖黄（K 型），极少数偏青（B 型）
+    const t = Math.random();
+    if (t > 0.88) {
+      starColors[i * 3] = 1.00; starColors[i * 3 + 1] = 0.90; starColors[i * 3 + 2] = 0.74;
+    } else if (t > 0.80) {
+      starColors[i * 3] = 0.72; starColors[i * 3 + 1] = 0.88; starColors[i * 3 + 2] = 1.00;
+    } else {
+      starColors[i * 3] = 0.90; starColors[i * 3 + 1] = 0.94; starColors[i * 3 + 2] = 1.00;
+    }
+  }
+
+  starGeometry.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+  starGeometry.setAttribute('aSize', new THREE.BufferAttribute(starSizes, 1));
+  starGeometry.setAttribute('aPhase', new THREE.BufferAttribute(starPhases, 1));
+  starGeometry.setAttribute('aColor', new THREE.BufferAttribute(starColors, 3));
+
+  const starMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uPixelRatio: { value: renderer.getPixelRatio() },
+      uStarBright: { value: 1.0 },
+    },
+    vertexShader: /* glsl */`
+      attribute float aSize;
+      attribute float aPhase;
+      attribute vec3 aColor;
+      uniform float uTime;
+      uniform float uPixelRatio;
+      uniform float uStarBright;
+      varying float vAlpha;
+      varying vec3 vColor;
+      void main() {
+        vec3 pos = position;
+        // 闪烁：每颗星自己的相位与频率，幅度压小，大了像故障
+        float tw = 0.86 + 0.14 * sin(uTime * (0.55 + fract(aPhase) * 0.85) + aPhase);
+        vAlpha = tw * 0.92 * uStarBright;
+        vColor = aColor;
+        vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+        // 相机背后的点必须剔除：负 w 会让它镜像翻到屏幕上，
+        // 攒成假的星环 / 星团
+        if (mv.z > -0.5) {
+          gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+          gl_PointSize = 0.0;
+          return;
+        }
+        gl_PointSize = aSize * uPixelRatio * (300.0 / -mv.z);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      varying float vAlpha;
+      varying vec3 vColor;
+      void main() {
+        float d = length(gl_PointCoord - 0.5);
+        if (d > 0.5) discard;
+        // 锐核 + 柔晕：只有一个 smoothstep 会变成毛球
+        float core = smoothstep(0.5, 0.0, d);
+        float halo = smoothstep(0.5, 0.10, d);
+        float a = (core * core * 0.90 + halo * 0.30) * vAlpha;
+        gl_FragColor = vec4(vColor, a);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const stars = new THREE.Points(starGeometry, starMaterial);
+
+  scene.add(stars);
+
+
+  /* ---------- 银河星尘 ----------
+     银河的颗粒感不能用 shader 高频噪声做：
+     那条带子在屏幕上又窄又长，噪声沿带方向的屏幕导数
+     比横向小几十倍，频率一上去立刻变成「拉丝金属」的摩尔纹。
+     所以颗粒交给真正的点云 —— 沿银道面撒一把细星，
+     每颗都是 1~2 像素，天然抗锯齿，也不吃填充率。 */
+  const MW_N = new THREE.Vector3(0.72, 0.62, 0.30).normalize();
+  const MW_U = new THREE.Vector3().crossVectors(MW_N, new THREE.Vector3(0, 1, 0)).normalize();
+  const MW_V = new THREE.Vector3().crossVectors(MW_N, MW_U);
+
+  const dustCount = isMobile ? 4200 : 12000;
+  const dustPositions = new Float32Array(dustCount * 3);
+  const dustSizes = new Float32Array(dustCount);
+  const dustColors = new Float32Array(dustCount * 3);
+
+  const _dv = new THREE.Vector3();
+  let dustN = 0;
+  for (let i = 0; i < dustCount; i++) {
+    const a = Math.random() * Math.PI * 2;
+    // 三次均匀分布相加 ≈ 正态：横向偏移不会在带边堆成一条硬线
+    const g = (Math.random() + Math.random() + Math.random() - 1.5) / 1.5;
+    const r = 80 + Math.random() * 40;
+
+    _dv.set(0, 0, 0)
+      .addScaledVector(MW_U, Math.cos(a))
+      .addScaledVector(MW_V, Math.sin(a))
+      .addScaledVector(MW_N, g * 0.11)
+      .normalize()
+      .multiplyScalar(r);
+
+    // 地平线以下的直接丢掉（没有实心地面挡着，留着会穿帮）
+    if (_dv.y < 0.6) continue;
+
+    dustPositions[dustN * 3] = _dv.x;
+    dustPositions[dustN * 3 + 1] = _dv.y;
+    dustPositions[dustN * 3 + 2] = _dv.z;
+
+    dustSizes[dustN] = 0.30 + Math.pow(Math.random(), 3) * 1.55;
+
+    if (Math.random() > 0.86) {
+      dustColors[dustN * 3] = 1.00; dustColors[dustN * 3 + 1] = 0.90; dustColors[dustN * 3 + 2] = 0.74;
+    } else {
+      dustColors[dustN * 3] = 0.78; dustColors[dustN * 3 + 1] = 0.85; dustColors[dustN * 3 + 2] = 1.00;
+    }
+    dustN++;
+  }
+
+  const dustGeometry = new THREE.BufferGeometry();
+  dustGeometry.setAttribute('position', new THREE.BufferAttribute(dustPositions.subarray(0, dustN * 3), 3));
+  dustGeometry.setAttribute('aSize', new THREE.BufferAttribute(dustSizes.subarray(0, dustN), 1));
+  dustGeometry.setAttribute('aColor', new THREE.BufferAttribute(dustColors.subarray(0, dustN * 3), 3));
+
+  const dustMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uOpacity: { value: 0 },
+      uPixelRatio: { value: renderer.getPixelRatio() },
+    },
+    vertexShader: /* glsl */`
+      attribute float aSize;
+      attribute vec3 aColor;
+      uniform float uPixelRatio;
+      varying vec3 vColor;
+      void main() {
+        vColor = aColor;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        if (mv.z > -0.5) {
+          gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+          gl_PointSize = 0.0;
+          return;
+        }
+        gl_PointSize = aSize * uPixelRatio * (240.0 / -mv.z);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform float uOpacity;
+      varying vec3 vColor;
+      void main() {
+        float d = length(gl_PointCoord - 0.5);
+        if (d > 0.5) discard;
+        float a = smoothstep(0.5, 0.05, d);
+        gl_FragColor = vec4(vColor, a * uOpacity);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const milkyDust = new THREE.Points(dustGeometry, dustMaterial);
+  scene.add(milkyDust);
+
+  // 照明：礼盒是唯一用真实光照的物体，天空和烟花都是自发光
+  const ambientLight = new THREE.AmbientLight('#2a3550', 1.2);
+  scene.add(ambientLight);
+
+  const keyLight = new THREE.DirectionalLight('#f0d8b8', 1.6);
+  keyLight.position.set(3, 8, 5);
+  scene.add(keyLight);
+
+  const rimLight = new THREE.PointLight('#8aa8d0', 0.9, 30, 2);
+  rimLight.position.set(-5, 3, 2);
+  scene.add(rimLight);
+
+  /* ============================================================
+     3.5 天空层：深夜 / 极光 / 银河
+
+     架构取舍：
+     底色（天顶的大色调）继续交给 scene.background，
+     穹顶只做「加法叠光」—— 地平线辉光、银河带、极光帘幕、地面反光。
+     好处是切换背景时，已经调好的整体影调不会崩。
+
+     写法上刻意避开了两个坑：
+     ① 银河不能用「距离银道面的高斯」单打独斗，
+        那样出来是一条边缘均匀的亮带，像贴了张纸条；
+        必须用多尺度噪声打碎，再用尘埃带切出暗纹；
+     ② 极光不能用二维噪声直接铺，
+        必须先把噪声在竖直方向压扁（v * 0.3），
+        横向才立得起来一根根光柱，否则就是一团绿色云。
+     ============================================================ */
+  const SKY_RADIUS = 160;
+
+  const skyUniforms = {
+    uGlow: { value: new THREE.Vector3(0.075, 0.105, 0.185) },
+    uGlowStrength: { value: 0.55 },
+    uAurora: { value: 0.0 },
+    uBand: { value: 0.0 },
+    uTime: { value: 0.0 },
+  };
+
+  const skyMaterial = new THREE.ShaderMaterial({
+    uniforms: skyUniforms,
+    vertexShader: /* glsl */`
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform vec3  uGlow;
+      uniform float uGlowStrength;
+      uniform float uAurora;
+      uniform float uBand;
+      uniform float uTime;
+      varying vec3 vDir;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float vnoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      float fbm3(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 3; i++) {
+          v += a * vnoise(p);
+          p = p * 2.03 + 17.1;
+          a *= 0.5;
+        }
+        return v / 0.875;
+      }
+
+      float fbm4(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * vnoise(p);
+          p = p * 2.03 + 17.1;
+          a *= 0.5;
+        }
+        return v / 0.9375;
+      }
+
+      void main() {
+        vec3 d = normalize(vDir);
+        float h = d.y;
+        float hp = max(h, 0.0);
+        vec3 add = vec3(0.0);
+
+        /* ---------- 大气辉光 ----------
+           地平线附近被大气多次散射抬起来的一层光。
+           两层指数：内层窄而亮（贴地），外层宽而弱（往上铺开）。 */
+        float skyGlow    = exp(-hp * 7.0) * 0.90 + exp(-hp * 2.0) * 0.22;
+        float groundGlow = exp(-max(-h, 0.0) * 9.0) * 0.34;
+        // 两段在 h≈0 处交叉淡化，避免地平线上出现一条亮度接缝
+        float atm = skyGlow * smoothstep(-0.05, 0.01, h)
+                  + groundGlow * smoothstep(0.02, -0.03, h);
+        add += uGlow * atm * uGlowStrength;
+
+        /* ---------- 银河 ----------
+           坐标取自「银道面内」：把视线方向投影到带的两个切向轴上。
+           好处是两个分量都在 [-1,1] 里平滑变化，
+           不会像 (d.x, d.z) 那样在极点附近被压扁，糊出一片摩尔纹。 */
+        if (uBand > 0.001) {
+          // 银道面法线。z 分量决定带子离视轴多远：
+          // 0 时带子正好穿过画面中心，会被卡片整块挡住；
+          // 0.30 时最近点抬到视轴上方约 13°，带子从卡片上方斜掠过去。
+          vec3 bn = normalize(vec3(0.72, 0.62, 0.30));
+          vec3 bu = normalize(cross(bn, vec3(0.0, 1.0, 0.0)));
+          vec3 bv = cross(bn, bu);
+          vec2 buv = vec2(dot(d, bu), dot(d, bv));
+
+          float bd = dot(d, bn);
+          float w = 0.120;
+          // 比高斯更「平顶」的剖面：核心宽、边缘软，
+          // 高斯出来是一条中间亮两头化的光条，不像星带
+          float x = abs(bd) / w;
+          // 地平线以下直接掐掉：场景里没有实心地面，
+          // 加法混合会让这条带子一路亮到画面底部，像探照灯
+          float aboveH = smoothstep(-0.04, 0.06, h);
+          float band = exp(-pow(x, 1.7)) * aboveH;
+
+          // 星云团块：两个尺度相乘再提对比，才有斑驳的星云感
+          float cl   = pow(fbm4(buv * 5.0 + 5.3), 1.7);
+          float fine = fbm3(buv * 14.0 - 2.1);
+          float clouds = 0.12 + 1.35 * cl * fine;
+
+          // 尘埃带：低频一条宽的（大裂缝），高频一条碎的（细暗纹）
+          float dustA = smoothstep(0.46, 0.60, fbm3(buv * 7.0 + 3.0));
+          float dustB = smoothstep(0.52, 0.68, fbm3(buv * 17.0 + 21.0));
+          float dust = max(dustA, dustB * 0.75);
+          float dustMask = dust * smoothstep(1.05, 0.05, x);
+
+          // 银心：暖核 + 一圈更宽的暖晕
+          // 必须落在银道面上（dot(gc, bn) ≈ 0），否则会飘成一块孤立的暖斑
+          vec3 gc = normalize(vec3(-0.096, 0.522, -0.849));
+          float cg = max(dot(d, gc), 0.0);
+          float core = pow(cg, 12.0);
+          float halo = pow(cg, 3.0);
+
+          vec3 bandCol = mix(vec3(0.44, 0.55, 0.86), vec3(0.98, 0.86, 0.66), max(core, halo * 0.45));
+          float amt = band * clouds * (1.0 - dustMask * 0.88) * uBand;
+          add += bandCol * amt * 0.42;
+
+        }
+
+        /* ---------- 极光 ----------
+           关键在「留空」：真实极光是几片帘幕挂在暗天上，
+           不是整片天空发绿。所以 macro（大尺度）和 blades（光柱）
+           都要做成稀疏的乘积，两者同时为 1 的地方才会亮。 */
+        if (uAurora > 0.001) {
+          float az = atan(d.x, -d.z);
+          float el = asin(clamp(h, -1.0, 1.0));
+
+          // 基线抬到 0.20 rad 左右：帘幕和地平线之间留一条暗带，
+          // 这条暗带是画面「透气」的地方，也是真实照片里常见的关系
+          // 底缘：低频正弦定大形，再叠一层噪声做细碎起伏。
+          // 只用正弦的话，底边会像用尺子画出来的直线。
+          float base = 0.104
+                     + 0.050 * sin(az * 0.95 + uTime * 0.050)
+                     + 0.024 * sin(az * 2.35 - uTime * 0.034)
+                     + 0.011 * sin(az * 5.10 + uTime * 0.019)
+                     + (vnoise(vec2(az * 6.0, uTime * 0.06)) - 0.5) * 0.030;
+
+          float v = el - base;
+
+          // 光柱越往上方位偏得越多 → 帘幕有扇面感，而不是一排平行竖条
+          float azTilt = az + v * 0.28;
+
+          float hem  = smoothstep(-0.006, 0.012, v);   // 底缘：锐
+          float body = exp(-max(v, 0.0) * 2.70);       // 向上：变淡
+          float env  = hem * body;
+
+          // 噪声在竖直方向压扁十几倍 → 一根根竖直光柱立起来
+          float rays   = fbm3(vec2(azTilt * 12.0 + uTime * 0.050, v * 0.26));
+          float rays2  = fbm3(vec2(azTilt * 28.0 - uTime * 0.075, v * 0.08));
+          float blades = smoothstep(0.34, 0.86, rays * 0.72 + rays2 * 0.46);
+          // 再和一层更宽的过渡混一次：纯 smoothstep 会切出刀口一样的黑缝
+          blades = 0.74 * blades + 0.26 * smoothstep(0.10, 0.90, rays);
+
+          // 大尺度分布：只有几片帘幕，其余是暗的
+          float macro = smoothstep(0.36, 0.86, fbm3(vec2(az * 1.05 + 3.3, 0.5 + uTime * 0.006)));
+
+          // 沿帘幕高度的明暗起伏：同一根光柱不会从头亮到尾
+          float vvar = 0.55 + 0.45 * fbm3(vec2(az * 19.0, v * 0.50 + uTime * 0.030));
+
+          float curtain = env * blades * macro * vvar;
+
+          // 底部氧绿 → 中层青 → 顶部氮紫
+          vec3 ac = mix(vec3(0.16, 1.00, 0.56), vec3(0.08, 0.70, 0.62), smoothstep(0.00, 0.08, v));
+          ac = mix(ac, vec3(0.44, 0.30, 0.98), smoothstep(0.04, 0.17, v));
+
+          // 亮部去饱和：真实照片里极光最亮处接近白，不是荧光绿
+          vec3 aCol = ac * curtain * 0.78;
+          float aMax = max(max(aCol.r, aCol.g), aCol.b);
+          aCol = mix(aCol, vec3(0.82, 0.96, 0.92), clamp(aMax * 0.55, 0.0, 0.45));
+          add += aCol * uAurora;
+
+          // 赤口：帘幕最下缘那条比帘幕本身更亮的细线
+          add += vec3(0.60, 1.00, 0.74)
+               * exp(-abs(v) * 120.0) * blades * macro * uAurora * 0.55;
+
+          // 极光打在地平线薄雾上的反光：很弱，只染一点青
+          // 极光打在地平线薄雾上的反光。
+          // 注意 hp 在地平线以下是恒等于 0 的，不加这一层 smoothstep，
+          // 整个地面会被刷成一块均匀的绿，地平线还会出现一条硬接缝。
+          add += vec3(0.04, 0.22, 0.16) * exp(-hp * 6.0)
+               * (0.22 + 0.78 * smoothstep(-0.02, 0.12, h)) * uAurora * 0.20;
+
+          // 雪原把头顶的帘幕映回来：只在 h<0 区域，且跟着同一段方位走
+          float gmask = smoothstep(0.0, -0.10, h);
+          add += vec3(0.05, 0.30, 0.20) * gmask * exp(h * 8.0) * macro * uAurora * 0.16;
+        }
+
+
+        gl_FragColor = vec4(add, 1.0);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.BackSide,
+  });
+
+  const skyDome = new THREE.Mesh(new THREE.SphereGeometry(SKY_RADIUS, 48, 28), skyMaterial);
+  skyDome.frustumCulled = false;
+  // 透明物体按距离排序会把它排到最前，这里强制先画
+  skyDome.renderOrder = -10;
+  scene.add(skyDome);
+  /* ---------- 三套预设 ---------- */
+  const SKY_PRESETS = {
+    // 深夜：几乎无色的深蓝黑，只有地平线一层极淡的冷光。
+    // 克制是这一档的全部意义 —— 主角是烟花。
+    night: {
+      bg: '#04070e', fog: '#060a13',
+      glow: [0.075, 0.105, 0.185], glowStrength: 0.55,
+      aurora: 0, band: 0.18, star: 1.0,
+    },
+    // 极光：底色压得更深更青，让绿色帘幕自己发光，不靠背景衬。
+    aurora: {
+      bg: '#03080b', fog: '#05100e',
+      glow: [0.022, 0.085, 0.070], glowStrength: 0.50,
+      aurora: 1, band: 0.0, star: 0.55,
+    },
+    // 银河：背景略提亮一点点，星空最密，银河带最亮。
+    galaxy: {
+      bg: '#04060f', fog: '#070b16',
+      glow: [0.085, 0.095, 0.170], glowStrength: 0.50,
+      aurora: 0, band: 1.0, star: 1.30,
+    },
+  };
+
+  const skyState = {
+    glow: new THREE.Vector3(0.075, 0.105, 0.185),
+    glowStrength: 0.55,
+    aurora: 0,
+    band: 0,
+    star: 1,
+    bg: new THREE.Color('#04070e'),
+    fog: new THREE.Color('#060a13'),
+  };
+
+  function pushSky() {
+    skyUniforms.uGlow.value.copy(skyState.glow);
+    skyUniforms.uGlowStrength.value = skyState.glowStrength;
+    skyUniforms.uAurora.value = skyState.aurora;
+    skyUniforms.uBand.value = skyState.band;
+    starMaterial.uniforms.uStarBright.value = skyState.star;
+    dustMaterial.uniforms.uOpacity.value = skyState.band;
+    scene.background.copy(skyState.bg);
+    scene.fog.color.copy(skyState.fog);
+  }
+
+  const _skyTmpGlow = new THREE.Vector3();
+  const _skyTmpBg = new THREE.Color();
+  const _skyTmpFog = new THREE.Color();
+
+  function setSky(name, instant) {
+    const preset = SKY_PRESETS[name];
+    if (!preset) return;
+
+    _skyTmpGlow.fromArray(preset.glow);
+    _skyTmpBg.set(preset.bg);
+    _skyTmpFog.set(preset.fog);
+
+    if (instant) {
+      skyState.glow.copy(_skyTmpGlow);
+      skyState.glowStrength = preset.glowStrength;
+      skyState.aurora = preset.aurora;
+      skyState.band = preset.band;
+      skyState.star = preset.star;
+      skyState.bg.copy(_skyTmpBg);
+      skyState.fog.copy(_skyTmpFog);
+      pushSky();
+      return;
+    }
+
+    // 记住起点，1.5 秒内平滑过渡。
+    // 极光/银河的开关是「强度渐变」，不是硬切，
+    // 所以切换时帘幕会像真的亮起来一样淡入。
+    const g0 = skyState.glow.clone();
+    const bg0 = skyState.bg.clone();
+    const fog0 = skyState.fog.clone();
+    const s0 = skyState.glowStrength;
+    const a0 = skyState.aurora;
+    const b0 = skyState.band;
+    const st0 = skyState.star;
+
+    addTween(0, 1500, (t) => {
+      const e = t * t * (3 - 2 * t); // smoothstep
+      skyState.glow.lerpVectors(g0, _skyTmpGlow, e);
+      skyState.bg.copy(bg0).lerp(_skyTmpBg, e);
+      skyState.fog.copy(fog0).lerp(_skyTmpFog, e);
+      skyState.glowStrength = s0 + (preset.glowStrength - s0) * e;
+      skyState.aurora = a0 + (preset.aurora - a0) * e;
+      skyState.band = b0 + (preset.band - b0) * e;
+      skyState.star = st0 + (preset.star - st0) * e;
+      pushSky();
+    });
+  }
+  /* ---------- 切换按钮 ---------- */
+  const BG_STORAGE_KEY = 'ny.bg.v1';
+  const bgButtons = Array.from(document.querySelectorAll('.bg-opt'));
+
+  function markBgUI(name) {
+    bgButtons.forEach((b) => {
+      const on = b.dataset.bg === name;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-checked', String(on));
+    });
+  }
+
+  function chooseBg(name, instant) {
+    if (!SKY_PRESETS[name]) return;
+    markBgUI(name);
+    setSky(name, instant);
+    try { localStorage.setItem(BG_STORAGE_KEY, name); } catch (e) {}
+  }
+
+  bgButtons.forEach((b) => {
+    b.addEventListener('click', () => chooseBg(b.dataset.bg, false));
+  });
+
+  (function initSky() {
+    let saved = 'night';
+    try { saved = localStorage.getItem(BG_STORAGE_KEY) || 'night'; } catch (e) {}
+    if (!SKY_PRESETS[saved]) saved = 'night';
+    chooseBg(saved, true);
+  })();
+
+  /* ============================================================
+     4. 烟花粒子系统（性能重构）
+        物理不变：欧拉积分 + 重力 + 空气阻力
+        v.y += g*dt;  v *= drag^(60dt);  pos += v*dt
+
+        三处关键改动：
+        ① 紧凑活动表 activeList —— 每帧只遍历「真正活着」的粒子，
+           而不是无条件扫满整个池子；
+        ② 阻力因子按档位每帧只算一次 —— 原来是每个粒子每帧一次
+           Math.pow，一次爆炸就是上千次超越函数调用；
+        ③ 爆炸阶段零对象分配 —— 颜色抖动预生成成 LUT，
+           速度直接写标量，避免每发烟花一次 GC 尖峰（那种「顿一下」）。
+     ============================================================ */
+  const PARTICLE_BUDGET = isMobile ? CONFIG.mobileParticleBudget : CONFIG.baseParticleBudget;
+  const BURST_CAP = isMobile ? CONFIG.mobileBurst : CONFIG.baseBurst;
+
+  const positions = new Float32Array(PARTICLE_BUDGET * 3);
+  const colors = new Float32Array(PARTICLE_BUDGET * 3);
+  const sizes = new Float32Array(PARTICLE_BUDGET);
+  const alphas = new Float32Array(PARTICLE_BUDGET);
+
+  // 每粒子状态全部落成类型化数组，池子本身不产生任何对象
+  const pAlive = new Uint8Array(PARTICLE_BUDGET);
+  const pVX = new Float32Array(PARTICLE_BUDGET);
+  const pVY = new Float32Array(PARTICLE_BUDGET);
+  const pVZ = new Float32Array(PARTICLE_BUDGET);
+  const pGravity = new Float32Array(PARTICLE_BUDGET);
+  const pLife = new Float32Array(PARTICLE_BUDGET);
+  const pMaxLife = new Float32Array(PARTICLE_BUDGET);
+  const pBaseSize = new Float32Array(PARTICLE_BUDGET);
+  const pDragId = new Uint8Array(PARTICLE_BUDGET);
+
+  // 阻力只有这几个离散档位，按档位缓存每帧的衰减系数
+  const DRAG_TABLE = [0.992, 0.972, 0.983, 0.981, 0.976, 0.988, 0.984, 0.995];
+  const DRAG_LOG = new Float32Array(DRAG_TABLE.length);
+  for (let i = 0; i < DRAG_TABLE.length; i++) DRAG_LOG[i] = Math.log(DRAG_TABLE[i]);
+  const dragFactor = new Float32Array(DRAG_TABLE.length);
+  const DRAG = { rocket: 0, willow: 1, ring: 2, star: 3, dandelion: 4, ember: 5, soft: 7 };
+
+  // 活动索引表：紧凑、无空洞，遍历长度 = 存活数
+  const activeList = new Int32Array(PARTICLE_BUDGET);
+  let activeCount = 0;
+  let freeCursor = 0;
+  let colorDirty = false;
+
+  // 颜色抖动 LUT：每次爆炸预生成 18 个变体，逐粒子只做数组读取
+  const LUT_SIZE = 18;
+  const colorLut = new Float32Array(LUT_SIZE * 3);
+  const _hsl = { h: 0, s: 0, l: 0 };
+  const _tmpColor = new THREE.Color();
+
+  function buildColorLut(baseColor) {
+    baseColor.getHSL(_hsl);
+    for (let i = 0; i < LUT_SIZE; i++) {
+      const h = (_hsl.h + (Math.random() - 0.5) * 0.06 + 1) % 1;
+      const s = Math.min(1, Math.max(0, _hsl.s + (Math.random() - 0.5) * 0.12));
+      const l = Math.min(1, Math.max(0, _hsl.l + (Math.random() - 0.5) * 0.15));
+      _tmpColor.setHSL(h, s, l);
+      colorLut[i * 3] = _tmpColor.r;
+      colorLut[i * 3 + 1] = _tmpColor.g;
+      colorLut[i * 3 + 2] = _tmpColor.b;
+    }
+  }
+
+  /* ────────────────────────────────────────────────────────────
+     烟花由两层构成：
+     ① 火花头（Points）—— 小而锐，负责颜色与亮点；
+     ② 拖尾（LineSegments）—— 沿速度方向拉出的一道细线，
+        负责「速度感」。真实烟花的形态就是「亮头 + 细长余痕」，
+        而不是一堆互相叠加的大圆盘。
+     ──────────────────────────────────────────────────────────── */
+  const particleGeometry = new THREE.BufferGeometry();
+  particleGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  particleGeometry.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+  particleGeometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+  particleGeometry.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+  particleGeometry.setDrawRange(0, PARTICLE_BUDGET);
+
+  const particleMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uPixelRatio: { value: renderer.getPixelRatio() },
+    },
+    vertexShader: /* glsl */`
+      attribute vec3 aColor;
+      attribute float aSize;
+      attribute float aAlpha;
+      uniform float uPixelRatio;
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        vColor = aColor;
+        vAlpha = aAlpha;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uPixelRatio * (200.0 / -mv.z);
+        gl_PointSize = clamp(gl_PointSize, 0.8, 26.0);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        // 归一化半径：0 中心，1 边缘
+        float d = length(gl_PointCoord - 0.5) * 2.0;
+        if (d > 1.0) discard;
+        float a = 1.0 - d;
+        // 亮核 + 极淡外晕：中心过曝成白点，边缘迅速收干净，
+        // 这样才像火星，而不是一颗模糊的光斑
+        float intensity = a * a * 1.55 + a * 0.16;
+        // 颜色整体推到 1 以上：加法混合后核心自然过曝成白，
+        // 外圈仍保留原本的色相 —— 这才是真实火星的观感
+        vec3 finalColor = vColor * 2.1;
+        gl_FragColor = vec4(finalColor, vAlpha * intensity);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+  particleSystem.frustumCulled = false;
+  scene.add(particleSystem);
+
+  /* ---------- 拖尾层 ----------
+     每个存活粒子贡献一条线段：尾端 = 当前位置 - 速度 * TRAIL_TIME。
+     用紧凑缓冲区重建（只写存活粒子），drawRange 直接跟着 activeCount 走，
+     不浪费顶点，也不需要每帧上传整个池子。 */
+  const TRAIL_TIME = 0.072;
+
+  const trailPositions = new Float32Array(PARTICLE_BUDGET * 6);
+  const trailColors = new Float32Array(PARTICLE_BUDGET * 6);
+  const trailAlphas = new Float32Array(PARTICLE_BUDGET * 2);
+
+  const trailGeometry = new THREE.BufferGeometry();
+  trailGeometry.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
+  trailGeometry.setAttribute('aColor', new THREE.BufferAttribute(trailColors, 3));
+  trailGeometry.setAttribute('aAlpha', new THREE.BufferAttribute(trailAlphas, 1));
+  trailGeometry.setDrawRange(0, 0);
+
+  const trailMaterial = new THREE.ShaderMaterial({
+    vertexShader: /* glsl */`
+      attribute vec3 aColor;
+      attribute float aAlpha;
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        vColor = aColor;
+        vAlpha = aAlpha;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */`
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        gl_FragColor = vec4(vColor * 1.6, vAlpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  const trailLines = new THREE.LineSegments(trailGeometry, trailMaterial);
+  trailLines.frustumCulled = false;
+  scene.add(trailLines);
+
+  /* 全标量入参：调用方不需要构造 Vector3 / Color */
+  function spawnParticle(px, py, pz, vx, vy, vz, cr, cg, cb, size, life, gravity, dragId) {
+    let idx = -1;
+
+    if (activeCount < PARTICLE_BUDGET) {
+      for (let i = 0; i < PARTICLE_BUDGET; i++) {
+        const k = (freeCursor + i) % PARTICLE_BUDGET;
+        if (!pAlive[k]) {
+          idx = k;
+          freeCursor = (k + 1) % PARTICLE_BUDGET;
+          break;
+        }
+      }
+    }
+    if (idx < 0) {
+      // 池满：回收活动表里最老的一个，原地复用
+      idx = activeList[0];
+      activeList[0] = activeList[--activeCount];
+    } else {
+      pAlive[idx] = 1;
+    }
+    activeList[activeCount++] = idx;
+
+    const i3 = idx * 3;
+    positions[i3] = px;
+    positions[i3 + 1] = py;
+    positions[i3 + 2] = pz;
+    colors[i3] = cr;
+    colors[i3 + 1] = cg;
+    colors[i3 + 2] = cb;
+
+    pVX[idx] = vx;
+    pVY[idx] = vy;
+    pVZ[idx] = vz;
+    pGravity[idx] = gravity;
+    pLife[idx] = life;
+    pMaxLife[idx] = life;
+    pBaseSize[idx] = size;
+    pDragId[idx] = dragId;
+
+    sizes[idx] = size;
+    alphas[idx] = 1;
+    colorDirty = true;
+    return idx;
+  }
+
+  function killAt(listPos) {
+    const idx = activeList[listPos];
+    pAlive[idx] = 0;
+    alphas[idx] = 0;
+    sizes[idx] = 0;
+    positions[idx * 3 + 1] = -9999;
+    activeList[listPos] = activeList[--activeCount];
+  }
+
+  function clearAllParticles() {
+    for (let i = 0; i < activeCount; i++) {
+      const idx = activeList[i];
+      pAlive[idx] = 0;
+      alphas[idx] = 0;
+      sizes[idx] = 0;
+      positions[idx * 3 + 1] = -9999;
+    }
+    activeCount = 0;
+    freeCursor = 0;
+    trailGeometry.setDrawRange(0, 0);
+    particleGeometry.attributes.position.needsUpdate = true;
+    particleGeometry.attributes.aSize.needsUpdate = true;
+    particleGeometry.attributes.aAlpha.needsUpdate = true;
+  }
+
+  function updateParticles(dt) {
+    if (activeCount === 0) {
+      trailGeometry.setDrawRange(0, 0);
+      return;
+    }
+
+    // 阻力衰减：每帧每个档位只算一次 exp（原来逐粒子 Math.pow）
+    const k = dt * 60;
+    for (let d = 0; d < DRAG_TABLE.length; d++) {
+      dragFactor[d] = Math.exp(DRAG_LOG[d] * k);
+    }
+
+    let trailVerts = 0;
+
+    for (let i = 0; i < activeCount; ) {
+      const idx = activeList[i];
+
+      const life = pLife[idx] - dt;
+      if (life <= 0) {
+        // 换到当前位置的粒子还没被看过，所以 i 不前进
+        killAt(i);
+        continue;
+      }
+      pLife[idx] = life;
+
+      const f = dragFactor[pDragId[idx]];
+      pVY[idx] += pGravity[idx] * dt;
+
+      const vx = pVX[idx] * f;
+      const vy = pVY[idx] * f;
+      const vz = pVZ[idx] * f;
+      pVX[idx] = vx;
+      pVY[idx] = vy;
+      pVZ[idx] = vz;
+
+      const i3 = idx * 3;
+      const px = positions[i3] + vx * dt;
+      const py = positions[i3 + 1] + vy * dt;
+      const pz = positions[i3 + 2] + vz * dt;
+      positions[i3] = px;
+      positions[i3 + 1] = py;
+      positions[i3 + 2] = pz;
+
+      const lifeRatio = life / pMaxLife[idx];
+      const alpha = (lifeRatio > 0.3 ? 1.0 : lifeRatio / 0.3) * 0.95;
+      alphas[idx] = alpha;
+      sizes[idx] = pBaseSize[idx] * (0.6 + 0.4 * lifeRatio);
+
+      // ---- 拖尾：沿速度方向回拉一段 ----
+      const tp = trailVerts * 3;
+      trailPositions[tp] = px - vx * TRAIL_TIME;
+      trailPositions[tp + 1] = py - vy * TRAIL_TIME;
+      trailPositions[tp + 2] = pz - vz * TRAIL_TIME;
+      trailPositions[tp + 3] = px;
+      trailPositions[tp + 4] = py;
+      trailPositions[tp + 5] = pz;
+
+      const cr = colors[i3];
+      const cg = colors[i3 + 1];
+      const cb = colors[i3 + 2];
+      trailColors[tp] = cr;
+      trailColors[tp + 1] = cg;
+      trailColors[tp + 2] = cb;
+      trailColors[tp + 3] = cr;
+      trailColors[tp + 4] = cg;
+      trailColors[tp + 5] = cb;
+
+      // 尾端完全透明、头端亮：得到一条自然收尖的余痕
+      trailAlphas[trailVerts] = 0;
+      trailAlphas[trailVerts + 1] = alpha;
+
+      trailVerts += 2;
+      i++;
+    }
+
+    trailGeometry.setDrawRange(0, trailVerts);
+
+    // 只上传实际用到的区间：拖尾缓冲区按池子上限分配，
+    // 但每帧真正有数据的往往只有一半，全量上传纯属浪费带宽。
+    const posAttr = trailGeometry.attributes.position;
+    const colAttr = trailGeometry.attributes.aColor;
+    const alpAttr = trailGeometry.attributes.aAlpha;
+    if (posAttr.addUpdateRange) {
+      posAttr.addUpdateRange(0, trailVerts * 3);
+      colAttr.addUpdateRange(0, trailVerts * 3);
+      alpAttr.addUpdateRange(0, trailVerts);
+    }
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    alpAttr.needsUpdate = true;
+
+    particleGeometry.attributes.position.needsUpdate = true;
+    particleGeometry.attributes.aSize.needsUpdate = true;
+    particleGeometry.attributes.aAlpha.needsUpdate = true;
+    if (colorDirty) {
+      particleGeometry.attributes.aColor.needsUpdate = true;
+      colorDirty = false;
+    }
+  }
+
+  /* 速度生成：写入模块级标量，不返回新对象（原来每粒子 new 一个 Vector3）
+     环与星需要「整发共用」的参数：环的倾斜朝向、星的角数。
+     以前这两者都是逐粒子随机，结果环永远平躺成一条横带、
+     星永远糊成一团 —— 看起来就不像烟花。 */
+  let _vx = 0, _vy = 0, _vz = 0;
+  let _ringUx = 1, _ringUy = 0, _ringUz = 0;
+  let _ringVx = 0, _ringVy = 0, _ringVz = 1;
+  let _starRays = 6;
+
+  function randomizeBurstBasis(shape) {
+    if (shape === 'ring') {
+      // 随机倾角 + 随机方位，让环以各种角度朝向观众
+      const tilt = 0.95 + Math.random() * 1.3;
+      const spin = Math.random() * Math.PI * 2;
+      const cs = Math.cos(spin);
+      const sn = Math.sin(spin);
+      const ct = Math.cos(tilt);
+      const st = Math.sin(tilt);
+      _ringUx = cs; _ringUy = 0; _ringUz = sn;
+      _ringVx = -sn * ct; _ringVy = st; _ringVz = cs * ct;
+    } else if (shape === 'star') {
+      _starRays = 5 + ((Math.random() * 3) | 0);
+    }
+  }
+
+  function genVelocity(shape, i, count, speedBase) {
+    switch (shape) {
+      case 'willow': {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        const sp = Math.sin(phi);
+        const dx = sp * Math.cos(theta);
+        const dyRaw = Math.cos(phi);
+        const dz = sp * Math.sin(theta);
+        const dy = Math.abs(dyRaw) * 0.7 + dyRaw * 0.3;
+        const m = speedBase * (0.75 + Math.random() * 0.35);
+        _vx = dx * m; _vy = dy * m; _vz = dz * m;
+        break;
+      }
+      case 'ring': {
+        const angle = (i / count) * Math.PI * 2;
+        const r = 0.9 + Math.random() * 0.1;
+        const c = Math.cos(angle) * r * speedBase;
+        const sn = Math.sin(angle) * r * speedBase;
+        _vx = _ringUx * c + _ringVx * sn;
+        _vy = _ringUy * c + _ringVy * sn + (Math.random() - 0.5) * speedBase * 0.06;
+        _vz = _ringUz * c + _ringVz * sn;
+        break;
+      }
+      case 'star': {
+        const rays = _starRays;
+        const rayIndex = i % rays;
+        const rayAngle = (rayIndex / rays) * Math.PI * 2;
+        const spread = 0.055;
+        _vx = Math.cos(rayAngle) * speedBase + (Math.random() - 0.5) * spread * speedBase;
+        _vy = (Math.random() - 0.5) * spread * speedBase;
+        _vz = Math.sin(rayAngle) * speedBase + (Math.random() - 0.5) * spread * speedBase;
+        break;
+      }
+      case 'dandelion':
+      default: {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        const sp = Math.sin(phi);
+        const dx = sp * Math.cos(theta);
+        const dy = Math.cos(phi);
+        const dz = sp * Math.sin(theta);
+
+        let tx = Math.random() - 0.5;
+        let ty = Math.random() - 0.5;
+        let tz = Math.random() - 0.5;
+        const tl = Math.sqrt(tx * tx + ty * ty + tz * tz) || 1;
+        const ts = 0.25 / tl;
+        tx *= ts; ty *= ts; tz *= ts;
+
+        const m = speedBase * (0.62 + Math.random() * 0.28);
+        _vx = (dx + tx) * m;
+        _vy = (dy + ty) * m;
+        _vz = (dz + tz) * m;
+        break;
+      }
+    }
+  }
+
+  /* 升空 → 到点炸开。
+     入参改成标量 (x, z)，调用方不再需要 new Vector3。
+     尺寸基准按新公式标定：gl_PointSize ≈ size * 200 / 距离，
+     所以 size 0.3~0.6 大约对应屏幕上 2.5~5px 的火花头。 */
+  function launchFirework(ox, oz, shape = null, forcedColor = null) {
+    const chosenShape = shape || CONFIG.shapes[(Math.random() * CONFIG.shapes.length) | 0];
+    const color = forcedColor || CONFIG.palette[(Math.random() * CONFIG.palette.length) | 0];
+
+    const startY = -1;
+    const targetY = 6 + Math.random() * 7;
+
+    // 升空弹：速度快，拖尾自然被拉成一道长光迹
+    spawnParticle(
+      ox, startY, oz,
+      0, 16 + Math.random() * 4, 0,
+      color.r * 0.95, color.g * 0.88, color.b * 0.8,
+      0.7, 1.15, -6, DRAG.rocket
+    );
+
+    const explosionTimer = setTimeout(() => {
+      const ex = ox + (Math.random() - 0.5) * 0.6;
+      const ez = oz + (Math.random() - 0.5) * 0.6;
+
+      let count, speedBase, gravity, dragId, sizeBase, lifeBase;
+
+      switch (chosenShape) {
+        case 'willow':
+          count = Math.round(BURST_CAP * 0.85);
+          speedBase = 4.0; gravity = -7.8; dragId = DRAG.willow;
+          sizeBase = 0.78; lifeBase = 3.4;
+          break;
+        case 'ring':
+          count = Math.round(BURST_CAP * 0.72);
+          speedBase = 5.6; gravity = -2.4; dragId = DRAG.ring;
+          sizeBase = 0.66; lifeBase = 2.5;
+          break;
+        case 'star':
+          count = Math.round(BURST_CAP * 0.65);
+          speedBase = 6.0; gravity = -3.2; dragId = DRAG.star;
+          sizeBase = 0.63; lifeBase = 2.1;
+          break;
+        default:
+          count = Math.round(BURST_CAP * 0.95);
+          speedBase = 3.4; gravity = -1.5; dragId = DRAG.dandelion;
+          sizeBase = 0.72; lifeBase = 3.6;
+          break;
+      }
+
+      count = Math.min(count, BURST_CAP);
+
+      // 预生成颜色抖动，循环里只做数组读取，不再 clone / offsetHSL
+      buildColorLut(color);
+      randomizeBurstBasis(chosenShape);
+
+      for (let i = 0; i < count; i++) {
+        genVelocity(chosenShape, i, count, speedBase);
+
+        const p = (Math.random() * LUT_SIZE) | 0;
+        let cr = colorLut[p * 3];
+        let cg = colorLut[p * 3 + 1];
+        let cb = colorLut[p * 3 + 2];
+        if (Math.random() > 0.88) {
+          const pc = CONFIG.palette[(Math.random() * CONFIG.palette.length) | 0];
+          cr = pc.r; cg = pc.g; cb = pc.b;
+        }
+
+        spawnParticle(
+          ex + (Math.random() - 0.5) * 0.22,
+          targetY + (Math.random() - 0.5) * 0.22,
+          ez + (Math.random() - 0.5) * 0.22,
+          _vx, _vy, _vz,
+          cr, cg, cb,
+          sizeBase * (0.7 + Math.random() * 0.6),
+          lifeBase * (0.7 + Math.random() * 0.6),
+          gravity, dragId
+        );
+      }
+
+      // 余烬：慢速、长寿命、低重力，是「柳枝垂落」的那部分
+      const emberCount = Math.floor(count * 0.22);
+      for (let i = 0; i < emberCount; i++) {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        const sp = Math.sin(phi);
+        const m = speedBase * 0.26;
+        spawnParticle(
+          ex, targetY, ez,
+          sp * Math.cos(theta) * m,
+          Math.cos(phi) * m,
+          sp * Math.sin(theta) * m,
+          color.r * 0.9, color.g * 0.9, color.b * 0.9,
+          0.42,
+          4.4 + Math.random() * 2.0,
+          -0.9, DRAG.ember
+        );
+      }
+
+      flashBloom(0.12, 520);
+      playExplosionSound(chosenShape);
+    }, 1050);
+
+    return () => clearTimeout(explosionTimer);
+  }
+
+  /* Bloom 闪光：直接写 strength 会每帧重建 uniform，这里改成
+     目标值 + 主循环里线性趋近，避免频繁 setTimeout 抖动。 */
+  let bloomTargetStrength = BASE_BLOOM_STRENGTH;
+  let bloomFlashTimer = null;
+
+  function flashBloom(amount, duration) {
+    if (reducedMotion) return;
+    // 基准值跟随当前性能档位，避免降级后又被闪光拉回满效强度
+    bloomTargetStrength = PERF_TIERS[perfTier].bloom + amount;
+    clearTimeout(bloomFlashTimer);
+    bloomFlashTimer = setTimeout(() => {
+      bloomTargetStrength = PERF_TIERS[perfTier].bloom;
+    }, duration);
+  }
+
+  /* ============================================================
+     6. 音频系统（Web Audio API 实时合成，零外部文件）
+        默认静音，用户点击静音按钮后初始化。
+        只保留音效：烟花爆响 + 零点低频冲击。
+        原来的钢琴氛围乐已移除（用随机音阶无限循环铺底，
+        听久了单调，也容易被误认为「内置音乐」）。
+     ============================================================ */
+  let audioCtx = null;
+  let masterGain = null;
+  let audioEnabled = false;
+
+  function initAudio() {
+    if (audioCtx) return;
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 0.0;
+    masterGain.connect(audioCtx.destination);
+
+    const convolver = audioCtx.createConvolver();
+    const irLength = audioCtx.sampleRate * 3.2;
+    const irBuffer = audioCtx.createBuffer(2, irLength, audioCtx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = irBuffer.getChannelData(ch);
+      for (let i = 0; i < irLength; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / irLength, 3.2);
+      }
+    }
+    convolver.buffer = irBuffer;
+
+    const wetGain = audioCtx.createGain();
+    wetGain.gain.value = 0.35;
+    convolver.connect(wetGain);
+    wetGain.connect(masterGain);
+
+    const dryGain = audioCtx.createGain();
+    dryGain.gain.value = 0.65;
+    dryGain.connect(masterGain);
+
+    const masterFilter = audioCtx.createBiquadFilter();
+    masterFilter.type = 'lowpass';
+    masterFilter.frequency.value = 3200;
+    masterFilter.Q.value = 0.6;
+    masterFilter.connect(dryGain);
+    masterFilter.connect(convolver);
+
+    audioCtx._masterFilter = masterFilter;
+    audioCtx._wetGain = wetGain;
+    audioCtx._dryGain = dryGain;
+  }
+
+  function playMidnightImpact() {
+    if (!audioCtx || !audioEnabled) return;
+    const now = audioCtx.currentTime;
+
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(58, now);
+    osc.frequency.exponentialRampToValueAtTime(32, now + 1.2);
+
+    const oscGain = audioCtx.createGain();
+    oscGain.gain.setValueAtTime(0, now);
+    oscGain.gain.linearRampToValueAtTime(0.22, now + 0.06);
+    oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 2.4);
+
+    osc.connect(oscGain);
+    oscGain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 2.5);
+
+    const noiseBuffer = audioCtx.createBuffer(1, audioCtx.sampleRate * 1.8, audioCtx.sampleRate);
+    const noiseData = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < noiseData.length; i++) {
+      noiseData[i] = Math.random() * 2 - 1;
+    }
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = noiseBuffer;
+
+    const lowpass = audioCtx.createBiquadFilter();
+    lowpass.type = 'lowpass';
+    lowpass.frequency.setValueAtTime(680, now);
+    lowpass.frequency.exponentialRampToValueAtTime(70, now + 1.6);
+    lowpass.Q.value = 0.8;
+
+    const noiseGain = audioCtx.createGain();
+    noiseGain.gain.setValueAtTime(0, now);
+    noiseGain.gain.linearRampToValueAtTime(0.09, now + 0.05);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 1.7);
+
+    noise.connect(lowpass);
+    lowpass.connect(noiseGain);
+    noiseGain.connect(audioCtx.destination);
+    noise.start(now);
+    noise.stop(now + 1.8);
+  }
+
+  function playExplosionSound(shape) {
+    if (!audioCtx || !audioEnabled) return;
+    const now = audioCtx.currentTime;
+
+    const bufferSize = audioCtx.sampleRate * 0.5;
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / bufferSize, 2.5);
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = shape === 'willow' ? 420 : shape === 'ring' ? 680 : 520;
+
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0, now);
+    // 氛围乐移除后烟花音效成了唯一声源，电平从 0.035 提到 0.07
+    g.gain.linearRampToValueAtTime(0.07, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(audioCtx._masterFilter);
+    src.start(now);
+    src.stop(now + 0.6);
+  }
+
+  const muteBtn = document.getElementById('mute-btn');
+  const MASTER_VOLUME = 0.32;
+
+  /* 打开总音量（幂等，重复调用无副作用）。
+     为什么需要单独抽出来：
+     音乐源虽然已经连到 masterGain 并在播放，但 masterGain 默认是 0，
+     所以「选了音乐却听不见，还得再点一下喇叭」。
+     选完文件就该立刻出声，因此这段逻辑必须能被 loadCustomMusicFile 复用，
+     而不是只写死在按钮的 click 回调里。 */
+  function enableAudio() {
+    if (!audioCtx) initAudio();
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    if (audioEnabled) return;
+
+    audioEnabled = true;
+    const now = audioCtx.currentTime;
+    masterGain.gain.cancelScheduledValues(now);
+    masterGain.gain.setValueAtTime(masterGain.gain.value, now);
+    masterGain.gain.linearRampToValueAtTime(MASTER_VOLUME, now + 1.2);
+
+    muteBtn.classList.add('unmuted');
+    muteBtn.setAttribute('aria-label', '关闭声音');
+  }
+
+  muteBtn.addEventListener('click', async () => {
+    if (!audioCtx) {
+      initAudio();
+    }
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+
+    audioEnabled = !audioEnabled;
+
+    if (audioEnabled) {
+      masterGain.gain.cancelScheduledValues(audioCtx.currentTime);
+      masterGain.gain.setValueAtTime(masterGain.gain.value, audioCtx.currentTime);
+      masterGain.gain.linearRampToValueAtTime(MASTER_VOLUME, audioCtx.currentTime + 1.8);
+      muteBtn.classList.add('unmuted');
+      muteBtn.setAttribute('aria-label', '关闭声音');
+    } else {
+      masterGain.gain.cancelScheduledValues(audioCtx.currentTime);
+      masterGain.gain.setValueAtTime(masterGain.gain.value, audioCtx.currentTime);
+      masterGain.gain.linearRampToValueAtTime(0.0, audioCtx.currentTime + 1.2);
+      muteBtn.classList.remove('unmuted');
+      muteBtn.setAttribute('aria-label', '开启声音');
+    }
+  });
+
+  /* ---------- 自定义音乐文件（解码后经 masterGain 输出，受总静音控制） ---------- */
+  let customMusicSource = null;
+  let customMusicGain = null;
+  let customMusicBuffer = null;
+  let customMusicOn = true;
+  let hasCustomMusic = false;
+
+  function stopCustomMusic() {
+    if (customMusicSource) {
+      try { customMusicSource.stop(); } catch (e) {}
+      try { customMusicSource.disconnect(); } catch (e) {}
+      customMusicSource = null;
+    }
+    if (customMusicGain) {
+      try { customMusicGain.disconnect(); } catch (e) {}
+      customMusicGain = null;
+    }
+  }
+
+  function startCustomMusic() {
+    if (!customMusicBuffer || customMusicSource || !audioCtx) return;
+    const src = audioCtx.createBufferSource();
+    src.buffer = customMusicBuffer;
+    src.loop = true;
+    const gain = audioCtx.createGain();
+    gain.gain.value = 0.5;
+    src.connect(gain);
+    gain.connect(masterGain);
+    src.start(0);
+    customMusicSource = src;
+    customMusicGain = gain;
+  }
+
+  async function loadCustomMusicFile(file) {
+    // 选完文件就把总音量打开，不需要用户再点一次喇叭
+    enableAudio();
+    if (!audioCtx) return false;
+    if (audioCtx.state === 'suspended') { try { await audioCtx.resume(); } catch (e) {} }
+    stopCustomMusic();
+    const arr = await file.arrayBuffer();
+    const buffer = await audioCtx.decodeAudioData(arr);
+    customMusicBuffer = buffer;
+    hasCustomMusic = true;
+    if (customMusicOn) startCustomMusic();
+    return true;
+  }
+
+  function setCustomMusicOn(on) {
+    customMusicOn = on;
+    if (!audioCtx) return;
+    if (on) { if (hasCustomMusic) startCustomMusic(); }
+    else stopCustomMusic();
+  }
+
+  function clearCustomMusic() {
+    stopCustomMusic();
+    customMusicBuffer = null;
+    hasCustomMusic = false;
+  }
+
+  /* ============================================================
+     7. 倒计时 & 时序状态机（含演示模式）
+        - 真实模式：基于 Date 差值计算，后台标签页不漂移。[reference:6]
+        - 演示模式：3 秒后强制触发零点动画，不等待真实天数。
+     ============================================================ */
+  const countdownContainer = document.getElementById('countdown-container');
+  const targetYearLabel = document.getElementById('target-year-label');
+  const zeroNum = document.getElementById('zero-num');
+  const els = {
+    days: document.getElementById('days'),
+    hours: document.getElementById('hours'),
+    minutes: document.getElementById('minutes'),
+    seconds: document.getElementById('seconds'),
+  };
+
+  // 目标时间：自动取「下一个元旦零点」
+  let targetTime;
+  if (CONFIG.targetYear) {
+    targetTime = new Date(CONFIG.targetYear, 0, 1, 0, 0, 0, 0).getTime();
+  } else {
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const thisNewYear = new Date(currentYear, 0, 1, 0, 0, 0, 0);
+    targetTime = (now >= thisNewYear
+      ? new Date(currentYear + 1, 0, 1, 0, 0, 0, 0)
+      : thisNewYear
+    ).getTime();
+  }
+
+  const targetYear = new Date(targetTime).getFullYear();
+  targetYearLabel.textContent = targetYear;
+  // 零点后与标签连读为「距离 20XX 还有 0 秒」，不再重复显示年份
+  zeroNum.textContent = '0';
+
+  // 状态机
+  let state = 'loading'; // loading | ambient | countdown | final10 | zero | climax | afterglow
+  let lastTickSecond = -1;
+  let final10Triggered = false;
+  let zeroTriggered = false;
+  let demoMode = false;
+  let demoTimer = null;
+
+  // ---------- 演示模式开关逻辑 ----------
+  const demoToggle = document.getElementById('demo-toggle');
+  const demoLabel = document.getElementById('demo-label');
+
+  function setDemoMode(enabled) {
+    demoMode = enabled;
+    demoToggle.setAttribute('aria-checked', String(enabled));
+    demoLabel.textContent = enabled ? '快进中' : '快进';
+
+    if (enabled) {
+      clearTimeout(demoTimer);
+      // 如果已经触发过零点，先重置状态
+      if (zeroTriggered) {
+        resetForDemo();
+      }
+      // 确保倒计时可见
+      countdownContainer.classList.add('visible');
+      countdownContainer.classList.remove('flipped', 'final');
+      zeroTriggered = false;
+      final10Triggered = false;
+      state = 'countdown';
+
+      // 从 3 开始演示倒计时
+      let demoSeconds = 3;
+      writeNum('days', '00');
+      writeNum('hours', '00');
+      writeNum('minutes', '00');
+      writeNum('seconds', String(demoSeconds).padStart(2, '0'));
+
+      // 3 秒 → 2 → 1 → 0（触发零点）
+      demoTimer = setInterval(() => {
+        demoSeconds--;
+        if (demoSeconds >= 0) {
+          writeNum('seconds', String(Math.max(demoSeconds, 0)).padStart(2, '0'));
+        }
+        if (demoSeconds <= 0) {
+          clearInterval(demoTimer);
+          // 触发零点动画
+          if (!zeroTriggered) {
+            triggerZero();
+          }
+          // 演示完成后自动关闭开关（3 秒后）
+          setTimeout(() => {
+            if (demoMode) {
+              demoToggle.setAttribute('aria-checked', 'false');
+              demoLabel.textContent = '快进';
+              demoMode = false;
+            }
+          }, 3200);
+        }
+      }, 1000);
+
+    } else {
+      // 关闭演示：清理演示定时器，恢复真实倒计时
+      clearInterval(demoTimer);
+      clearTimeout(demoTimer);
+      demoTimer = null;
+
+      // 如果已经触发过零点，重置
+      if (zeroTriggered) {
+        resetForDemo();
+      }
+
+      // 恢复真实倒计时
+      countdownContainer.classList.remove('flipped', 'final');
+      zeroTriggered = false;
+      final10Triggered = false;
+      state = 'countdown';
+      invalidateCountdownText();
+      updateCountdown();
+    }
+  }
+
+  function resetForDemo() {
+    zeroTriggered = false;
+    final10Triggered = false;
+    state = 'countdown';
+    countdownContainer.classList.remove('flipped', 'final');
+    invalidateCountdownText();
+    greetingCard.classList.remove('visible');
+    greetingSignEl.classList.remove('visible');
+    flashEl.style.opacity = '0';
+    // 清空补间与全部粒子
+    tweens.length = 0;
+    clearAllParticles();
+  }
+
+  demoToggle.addEventListener('click', () => {
+    setDemoMode(!demoMode);
+  });
+
+  // ---------- 真实倒计时更新 ----------
+  // 只在数值真正变化时写 DOM：textContent 即使写入相同字符串，
+  // 也会让该元素重新计算样式；倒计时玻璃每重算一次，
+  // 叠在上面的任何效果都要跟着重做一遍。这里做一次 diff 就够了。
+  const lastText = { days: '', hours: '', minutes: '', seconds: '' };
+
+  function writeNum(key, value) {
+    if (lastText[key] === value) return;
+    lastText[key] = value;
+    els[key].textContent = value;
+  }
+
+  // 强制下一轮重写全部数字（切换模式后必须调用，否则 diff 会拦掉更新）
+  function invalidateCountdownText() {
+    lastText.days = '';
+    lastText.hours = '';
+    lastText.minutes = '';
+    lastText.seconds = '';
+  }
+
+  function updateCountdown() {
+    if (demoMode) return; // 演示模式由独立定时器驱动
+
+    const now = Date.now();
+    const diff = targetTime - now;
+
+    if (diff <= 0) {
+      if (!zeroTriggered) triggerZero();
+      return;
+    }
+
+    const totalSeconds = Math.floor(diff / 1000);
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    writeNum('days', String(days).padStart(2, '0'));
+    writeNum('hours', String(hours).padStart(2, '0'));
+    writeNum('minutes', String(minutes).padStart(2, '0'));
+    writeNum('seconds', String(seconds).padStart(2, '0'));
+
+    if (totalSeconds <= 10 && !final10Triggered) {
+      final10Triggered = true;
+      state = 'final10';
+      countdownContainer.classList.add('final');
+      startCameraBreathing();
+    }
+
+    lastTickSecond = totalSeconds;
+  }
+
+  // ---------- 零点触发 ----------
+  const flashEl = document.getElementById('flash');
+
+  function triggerZero() {
+    zeroTriggered = true;
+    state = 'zero';
+
+    countdownContainer.classList.add('flipped');
+    countdownContainer.classList.remove('final');
+
+    // 原来的 0.58 白闪会把整屏压成灰色近一秒，很廉价。
+    // 电影里的零点是一记短促的曝光，不是一块白布。
+    flashEl.style.transition = 'opacity 0.12s ease-out';
+    flashEl.style.opacity = '0.26';
+    setTimeout(() => {
+      flashEl.style.transition = 'opacity 0.55s cubic-bezier(0.22, 1, 0.36, 1)';
+      flashEl.style.opacity = '0';
+    }, 120);
+
+    // 全屏烟花齐发（7 发足够铺满画面，再多就糊成一片白）
+    for (let i = 0; i < 7; i++) {
+      setTimeout(() => {
+        launchFirework(
+          (Math.random() - 0.5) * 22,
+          -3 - Math.random() * 8
+        );
+      }, i * 150 + Math.random() * 90);
+    }
+
+    setTimeout(() => showGreeting(0), 900);
+    triggerCameraShake();
+    playMidnightImpact();
+
+    state = 'climax';
+    let climaxFireCount = 0;
+    const climaxInterval = setInterval(() => {
+      if (climaxFireCount > 13) {
+        clearInterval(climaxInterval);
+        state = 'afterglow';
+        return;
+      }
+      launchFirework(
+        (Math.random() - 0.5) * 26,
+        -4 - Math.random() * 10
+      );
+      climaxFireCount++;
+    }, 520);
+
+    setTimeout(() => {
+      clearInterval(climaxInterval);
+      state = 'afterglow';
+    }, CONFIG.climaxDuration);
+  }
+
+  /* ---------- 镜头呼吸 & 震动 ---------- */
+  let cameraBreathPhase = 0;
+  let cameraBreathing = false;
+
+  function startCameraBreathing() {
+    cameraBreathing = true;
+  }
+
+  let shakeIntensity = 0;
+  let shakeDecay = 0.94;
+
+  function triggerCameraShake() {
+    shakeIntensity = 0.06;
+    shakeDecay = 0.94;
+  }
+
+  /* ---------- 祝福贺卡 ---------- */
+  const greetingCard = document.getElementById('greeting-card');
+  const greetingTextEl = document.getElementById('greeting-text');
+  const greetingSignEl = document.getElementById('greeting-sign');
+  const typeCursor = document.getElementById('type-cursor');
+
+  /* ---------- 祝福语：基础 + 自定义（分离存储，基础永不被改写） ---------- */
+  // 基础祝福语：直接引用源码 CONFIG.greetings，始终保留、不可删除、不被覆盖。
+  const BASE_GREETINGS = CONFIG.greetings;
+
+  // 自定义祝福语：独立副本，持久化到本机浏览器；增删只作用于这份副本。
+  const CUSTOM_STORAGE_KEY = 'ny.customGreetings.v1';
+
+  function loadCustomGreetings() {
+    try {
+      const raw = localStorage.getItem(CUSTOM_STORAGE_KEY);
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      return arr
+        .filter(g => g && typeof g.main === 'string' && g.main.trim())
+        .map(g => ({
+          main: g.main.trim(),
+          sign: typeof g.sign === 'string' ? g.sign.trim() : ''
+        }));
+    } catch (e) { return []; }
+  }
+  let customGreetings = loadCustomGreetings();
+
+  // 运行时实际轮换的列表 = 基础副本 + 自定义副本（不回写 CONFIG）
+  function activeGreetings() {
+    return BASE_GREETINGS.concat(customGreetings);
+  }
+  function persistCustom() {
+    try { localStorage.setItem(CUSTOM_STORAGE_KEY, JSON.stringify(customGreetings)); } catch (e) {}
+  }
+
+  let greetingIndex = 0;
+  let typewriterTimer = null;
+  let greetingLoopTimer = null;
+
+  function showGreeting(index) {
+    const list = activeGreetings();
+    if (!list.length) return;
+    greetingIndex = ((index % list.length) + list.length) % list.length;
+    const data = list[greetingIndex];
+
+    greetingCard.classList.add('visible');
+    greetingSignEl.classList.remove('visible');
+    typeCursor.classList.add('active');
+
+    let charIndex = 0;
+    greetingTextEl.textContent = '';
+    clearInterval(typewriterTimer);
+
+    typewriterTimer = setInterval(() => {
+      if (charIndex < data.main.length) {
+        greetingTextEl.textContent += data.main[charIndex];
+        charIndex++;
+      } else {
+        clearInterval(typewriterTimer);
+        typeCursor.classList.remove('active');
+        setTimeout(() => {
+          greetingSignEl.textContent = data.sign || '';
+          if (data.sign) greetingSignEl.classList.add('visible');
+        }, 400);
+
+        clearTimeout(greetingLoopTimer);
+        greetingLoopTimer = setTimeout(() => {
+          greetingCard.classList.remove('visible');
+          greetingSignEl.classList.remove('visible');
+          setTimeout(() => showGreeting(greetingIndex + 1), 2200);
+        }, 7000);
+      }
+    }, 120);
+  }
+
+  // 祝福语变更后，从第一条重新轮换（仅影响运行时副本，不动基础代码）
+  function restartGreeting() {
+    clearInterval(typewriterTimer);
+    clearTimeout(greetingLoopTimer);
+    greetingCard.classList.remove('visible');
+    greetingSignEl.classList.remove('visible');
+    greetingIndex = 0;
+    setTimeout(() => showGreeting(0), 600);
+  }
+
+  /* 暴露给面板脚本的桥接接口 */
+  window.__NY = Object.assign(window.__NY || {}, {
+    getBase: () => BASE_GREETINGS.map(g => ({ main: g.main, sign: g.sign })),
+    getCustom: () => customGreetings.map(g => ({ main: g.main, sign: g.sign })),
+    addCustom(main, sign) {
+      const m = (main || '').trim();
+      if (!m) return false;
+      customGreetings.push({ main: m, sign: (sign || '').trim() });
+      persistCustom();
+      restartGreeting();
+      return true;
+    },
+    removeCustom(i) {
+      if (i < 0 || i >= customGreetings.length) return;
+      customGreetings.splice(i, 1);
+      persistCustom();
+      restartGreeting();
+    },
+    clearCustom() {
+      customGreetings = [];
+      persistCustom();
+      restartGreeting();
+    },
+    // 音乐桥接
+    loadMusicFile: (file) => loadCustomMusicFile(file),
+    setMusicOn: (on) => setCustomMusicOn(on),
+    clearMusic: () => clearCustomMusic(),
+    hasMusic: () => hasCustomMusic
+  });
+
+  /* ============================================================
+     8. 自动烟花 & 交互
+     ============================================================ */
+  let autoFireTimeout = null;
+  function scheduleAutoFire() {
+    if (autoFireTimeout) clearTimeout(autoFireTimeout);
+
+    const isClimax = state === 'climax' || state === 'zero';
+    const isFinal10 = state === 'final10';
+
+    let minDelay = CONFIG.autoFireIntervalMin;
+    let maxDelay = CONFIG.autoFireIntervalMax;
+
+    if (isClimax) {
+      minDelay = 280; maxDelay = 520;
+    } else if (isFinal10) {
+      minDelay = 1800; maxDelay = 3200;
+    } else if (state === 'afterglow') {
+      minDelay = 5200; maxDelay = 9000;
+    }
+
+    const delay = minDelay + Math.random() * (maxDelay - minDelay);
+
+    autoFireTimeout = setTimeout(() => {
+      if (state !== 'loading' && state !== 'ambient') {
+        launchFirework(
+          (Math.random() - 0.5) * (isMobile ? 12 : 20),
+          -4 - Math.random() * 8
+        );
+      }
+      scheduleAutoFire();
+    }, delay);
+  }
+
+  function handlePointerFire(e) {
+    if (state === 'loading') return;
+    const x = (e.clientX / window.innerWidth - 0.5) * 2;
+    launchFirework(x * 16, -4 - Math.random() * 6);
+  }
+
+  window.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('#mute-btn') || e.target.closest('#demo-toggle-wrap') ||
+        e.target.closest('#gear-btn') || e.target.closest('#setup-panel') ||
+        e.target.closest('#setup-scrim') || e.target.closest('#photo-layer') ||
+        e.target.closest('#photo-lightbox')) return;
+    handlePointerFire(e);
+  });
+
+  // 鼠标视差
+  let mouseX = 0, mouseY = 0;
+  let targetMouseX = 0, targetMouseY = 0;
+
+  window.addEventListener('pointermove', (e) => {
+    targetMouseX = (e.clientX / window.innerWidth - 0.5) * 2;
+    targetMouseY = (e.clientY / window.innerHeight - 0.5) * 2;
+  });
+
+  /* ============================================================
+     9. 帧率监控 & 分级降级
+        原版只在「低于 28fps」时降一次，降完就不再管，
+        而且在临界点容易来回抖。现在改成四级阶梯 + 冷却时间。
+     ============================================================ */
+  const PERF_TIERS = [
+    { label: '满效', scale: 1.00, bloom: 0.50, grain: 0.055, bloomOn: true },
+    { label: '均衡', scale: 0.88, bloom: 0.43, grain: 0.035, bloomOn: true },
+    { label: '省电', scale: 0.75, bloom: 0.34, grain: 0.022, bloomOn: true },
+    { label: '保底', scale: 0.64, bloom: 0.00, grain: 0.015, bloomOn: false },
+  ];
+
+  let perfTier = 0;
+  let frameCount = 0;
+  let fpsAccum = 0;
+  let currentFPS = 60;
+  let perfCooldown = 3.0; // 启动预热，前 3 秒不判定
+
+  function applyPerfTier(tier) {
+    const cfg = PERF_TIERS[tier];
+    perfScale = cfg.scale;
+
+    const ratio = computePixelRatio();
+    renderer.setPixelRatio(ratio);
+    composer.setPixelRatio(ratio);
+    composer.setSize(window.innerWidth, window.innerHeight);
+    applyBloomSize(window.innerWidth, window.innerHeight); // 必须在 setSize 之后
+
+    bloomTargetStrength = cfg.bloom;
+    bloomPass.strength = cfg.bloom;
+    bloomPass.enabled = cfg.bloomOn;
+    cinematicPass.uniforms.uGrainIntensity.value = reducedMotion ? 0.02 : cfg.grain;
+
+    particleMaterial.uniforms.uPixelRatio.value = ratio;
+    starMaterial.uniforms.uPixelRatio.value = ratio;
+
+  }
+
+  function monitorPerformance(dt) {
+    frameCount++;
+    fpsAccum += dt;
+
+    if (perfCooldown > 0) {
+      perfCooldown -= dt;
+      if (fpsAccum >= 1.0) { frameCount = 0; fpsAccum = 0; }
+      return;
+    }
+
+    if (fpsAccum < 1.0) return;
+
+    currentFPS = frameCount / fpsAccum;
+    frameCount = 0;
+    fpsAccum = 0;
+
+    if (state === 'loading') return;
+
+    if (currentFPS < 45 && perfTier < PERF_TIERS.length - 1) {
+      perfTier++;
+      applyPerfTier(perfTier);
+      perfCooldown = 2.5;
+      console.warn(
+        `[电影贺卡] 当前 ${currentFPS.toFixed(1)}fps → 自动降级到「${PERF_TIERS[perfTier].label}」`
+      );
+    }
+  }
+
+  /* ============================================================
+     10. 响应式
+     ============================================================ */
+  function updateLetterbox() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const ratio = w / h;
+    const letterboxTop = document.getElementById('letterbox-top');
+    const letterboxBottom = document.getElementById('letterbox-bottom');
+
+    if (ratio > 1.45) {
+      const filmHeight = w / 2.39;
+      const barHeight = Math.max(0, (h - filmHeight) / 2);
+      letterboxTop.style.height = `${barHeight}px`;
+      letterboxBottom.style.height = `${barHeight}px`;
+    } else {
+      letterboxTop.style.height = '0px';
+      letterboxBottom.style.height = '0px';
+    }
+  }
+
+  function onResize() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+
+    const ratio = computePixelRatio();
+    renderer.setPixelRatio(ratio);
+    renderer.setSize(w, h);
+    composer.setPixelRatio(ratio);
+    composer.setSize(w, h);
+
+    applyBloomSize(w, h); // 必须在 composer.setSize 之后，否则被覆盖回全尺寸
+    cinematicPass.uniforms.uResolution.value.set(w, h);
+
+    particleMaterial.uniforms.uPixelRatio.value = ratio;
+    starMaterial.uniforms.uPixelRatio.value = ratio;
+
+    updateLetterbox();
+  }
+
+  window.addEventListener('resize', () => {
+    clearTimeout(window._resizeTimer);
+    window._resizeTimer = setTimeout(onResize, 120);
+  });
+
+  updateLetterbox();
+
+  /* ============================================================
+     11. 主循环
+     ============================================================ */
+  let lastBreatheState = null;
+
+  function animate() {
+    requestAnimationFrame(animate);
+
+    const dt = Math.min(clock.getDelta(), 0.05);
+    const elapsed = clock.elapsedTime;
+    const now = performance.now();
+
+    monitorPerformance(dt);
+
+    // 星空视差
+    stars.rotation.y += dt * 0.003;
+    mouseX += (targetMouseX - mouseX) * 0.02;
+    mouseY += (targetMouseY - mouseY) * 0.02;
+    stars.position.x = mouseX * 0.8;
+    stars.position.y = -mouseY * 0.5;
+    starMaterial.uniforms.uTime.value = elapsed;
+    skyUniforms.uTime.value = elapsed;
+
+    updateParticles(dt);
+    updateTweens(now);
+
+    // 镜头：只在真正变化时才重算投影矩阵 / 朝向
+    let camMoved = false;
+
+    if (cameraBreathing) {
+      cameraBreathPhase += dt * 0.55;
+      const s = Math.sin(cameraBreathPhase);
+      camera.position.z = 18 * (1 + s * 0.008);
+      const fov = 35 - s * 0.35;
+      if (Math.abs(camera.fov - fov) > 0.004) {
+        camera.fov = fov;
+        camera.updateProjectionMatrix();
+      }
+      camMoved = true;
+    }
+
+    if (shakeIntensity > 0.001) {
+      camera.position.x = (Math.random() - 0.5) * shakeIntensity;
+      camera.position.y = 2.2 + (Math.random() - 0.5) * shakeIntensity;
+      shakeIntensity *= shakeDecay;
+      camMoved = true;
+    } else if (Math.abs(camera.position.x) > 0.001 || Math.abs(camera.position.y - 2.2) > 0.001) {
+      camera.position.x *= 0.9;
+      camera.position.y += (2.2 - camera.position.y) * 0.06;
+      camMoved = true;
+    }
+
+    if (camMoved) camera.lookAt(0, 3.2, -2);
+
+
+    // Bloom 闪光用缓动趋近，避免每帧写 uniform 造成的跳变
+    if (Math.abs(bloomPass.strength - bloomTargetStrength) > 0.002) {
+      bloomPass.strength += (bloomTargetStrength - bloomPass.strength) * Math.min(1, dt * 6);
+    }
+
+    cinematicPass.uniforms.uTime.value = elapsed;
+
+    // 贺卡呼吸光：只在状态翻转时切 class，不要每帧 add/remove
+    if (state === 'climax' || state === 'afterglow') {
+      const shouldBreathe = Math.sin(elapsed * 1.2) > 0.2;
+      if (shouldBreathe !== lastBreatheState) {
+        lastBreatheState = shouldBreathe;
+        greetingCard.classList.toggle('breathe', shouldBreathe);
+      }
+    } else if (lastBreatheState !== false) {
+      lastBreatheState = false;
+      greetingCard.classList.remove('breathe');
+    }
+
+    composer.render();
+  }
+
+  /* ============================================================
+     12. 启动序列
+     ============================================================ */
+  function boot() {
+    setTimeout(() => {
+      state = 'countdown';
+      countdownContainer.classList.add('visible');
+      scheduleAutoFire();
+
+      setTimeout(() => {
+        launchFirework((Math.random() - 0.5) * 8, -6);
+      }, 2200);
+    }, 1600);
+  }
+
+  boot();
+  animate();
+
+  // 真实倒计时低频驱动（演示模式下跳过）
+  setInterval(() => {
+    if (!zeroTriggered && !demoMode) {
+      updateCountdown();
+    }
+  }, 200);
+
+  updateCountdown();
+
+  console.log(
+    '%c🎬 电影贺卡已启动 | Three.js r160 | 粒子池: ' + PARTICLE_BUDGET +
+    ' | 渲染倍率: ' + renderer.getPixelRatio().toFixed(2) +
+    ' | Bloom: 半分辨率',
+    'color: #d4af7a; font-family: serif; font-size: 13px;'
+  );
+  </script>
+
+  <!-- ================================================================
+       面板交互：音乐 / 照片 / 祝福语（运行时副本，不回写源码基础祝福）
+       ================================================================ -->
+  <script>
+  (function () {
+    'use strict';
+
+    function init() {
+      const NY = window.__NY;
+      if (!NY) { setTimeout(init, 120); return; }
+
+      const gearBtn    = document.getElementById('gear-btn');
+      const scrim      = document.getElementById('setup-scrim');
+      const panel      = document.getElementById('setup-panel');
+      const closeBtn   = document.getElementById('panel-close');
+
+      const musicBtn   = document.getElementById('musicBtn');
+      const musicInput = document.getElementById('musicInput');
+      const musicToggle= document.getElementById('musicToggle');
+
+      const photoBtn   = document.getElementById('photoBtn');
+      const photoInput = document.getElementById('photoInput');
+      const photoToggle= document.getElementById('photoToggle');
+      const photoLayer = document.getElementById('photo-layer');
+
+      const blessList  = document.getElementById('bless-list');
+      const blessMain  = document.getElementById('bless-main');
+      const blessSign  = document.getElementById('bless-sign');
+      const blessAdd   = document.getElementById('bless-add');
+      const blessClear = document.getElementById('bless-clear');
+
+      const lightbox    = document.getElementById('photo-lightbox');
+      const lightboxImg = document.getElementById('lightbox-image');
+      const lightboxCls = document.getElementById('lightbox-close');
+
+      /* ---------- 面板开合 ---------- */
+      function openPanel() { panel.classList.add('open'); scrim.classList.add('open'); }
+      function closePanel() { panel.classList.remove('open'); scrim.classList.remove('open'); }
+      gearBtn.addEventListener('click', () => panel.classList.contains('open') ? closePanel() : openPanel());
+      closeBtn.addEventListener('click', closePanel);
+      scrim.addEventListener('click', closePanel);
+
+      /* ---------- 音乐 ---------- */
+      musicToggle.disabled = !NY.hasMusic();
+      musicToggle.addEventListener('change', () => {
+        NY.setMusicOn(musicToggle.checked);
+      });
+
+      musicBtn.addEventListener('click', () => musicInput.click());
+      musicInput.addEventListener('change', async function () {
+        const f = this.files && this.files[0];
+        if (!f) {
+          NY.clearMusic();
+          musicBtn.textContent = '选择音频文件（不选则只有烟花音效）';
+          musicBtn.classList.remove('selected');
+          musicToggle.disabled = true;
+          musicToggle.checked = false;
+          return;
+        }
+        musicBtn.textContent = '♪ 解码中…';
+        musicBtn.classList.add('selected');
+        try {
+          await NY.loadMusicFile(f);
+          musicBtn.textContent = '♪ ' + (f.name.length > 22 ? f.name.slice(0, 21) + '…' : f.name);
+          musicToggle.disabled = false;
+          musicToggle.checked = true;
+          // 直接改 checked 不会触发 change，必须显式同步一次播放状态，
+          // 否则之前手动关过音乐时，开关显示「开」但实际不播。
+          NY.setMusicOn(true);
+        } catch (err) {
+          console.warn('音频解码失败：', err);
+          musicBtn.textContent = '音频解码失败，请换一个文件';
+          musicBtn.classList.remove('selected');
+          musicToggle.disabled = true;
+        }
+        this.value = '';
+      });
+
+      /* ---------- 照片（运行时副本，不持久化） ---------- */
+      let photos = [];
+      const PHOTO_SLOTS = [
+        { left: '6%',  top: '22%' },
+        { left: '78%', top: '20%' },
+        { left: '8%',  top: '62%' },
+        { left: '80%', top: '60%' },
+        { left: '14%', top: '38%' },
+        { left: '72%', top: '38%' }
+      ];
+
+      function renderPhotos() {
+        photoLayer.innerHTML = '';
+        const visible = photoToggle.checked;
+        photoLayer.classList.toggle('has-photos', visible && photos.length > 0);
+        if (!visible || !photos.length) return;
+
+        const limit = Math.min(photos.length, PHOTO_SLOTS.length);
+        for (let i = 0; i < limit; i++) {
+          const slot = PHOTO_SLOTS[i];
+          const card = document.createElement('div');
+          card.className = 'photo-card';
+          card.style.left = slot.left;
+          card.style.top = slot.top;
+          card.style.animationDelay = (i * 0.1) + 's';
+          const img = document.createElement('img');
+          img.src = photos[i].src;
+          img.alt = '照片 ' + (i + 1);
+          card.appendChild(img);
+          card.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openLightbox(photos[i].src);
+          });
+          // 入场动画播完就交还给 CSS 的静态状态，
+          // 否则 fill-mode: forwards 会一直压着 transform，hover 失效
+          card.addEventListener(
+            'animationend',
+            () => card.classList.add('settled'),
+            { once: true }
+          );
+          photoLayer.appendChild(card);
+        }
+      }
+
+      photoBtn.addEventListener('click', () => photoInput.click());
+      photoInput.addEventListener('change', function () {
+        const files = this.files;
+        if (!files || !files.length) return;
+        photos = [];
+        const count = files.length;
+        let done = 0;
+        for (let i = 0; i < count; i++) {
+          const reader = new FileReader();
+          reader.onload = (e) => {
+            photos.push({ src: e.target.result });
+            done++;
+            if (done === count) {
+              photoBtn.textContent = '✓ 已选择 ' + count + ' 张照片';
+              photoBtn.classList.add('selected');
+              renderPhotos();
+            }
+          };
+          reader.readAsDataURL(files[i]);
+        }
+        this.value = '';
+      });
+      photoToggle.addEventListener('change', renderPhotos);
+
+      /* ---------- 照片灯箱 ---------- */
+      function openLightbox(src) {
+        lightboxImg.src = src;
+        lightbox.style.display = 'flex';
+        void lightbox.offsetWidth;
+        lightbox.classList.add('active');
+        window.addEventListener('keydown', escCloseLightbox);
+      }
+      function closeLightbox() {
+        lightbox.classList.remove('active');
+        window.removeEventListener('keydown', escCloseLightbox);
+        setTimeout(() => {
+          lightbox.style.display = 'none';
+          lightboxImg.removeAttribute('src');
+        }, 300);
+      }
+      function escCloseLightbox(e) { if (e.key === 'Escape') closeLightbox(); }
+      lightboxCls.addEventListener('click', (e) => { e.stopPropagation(); closeLightbox(); });
+      lightbox.addEventListener('click', (e) => { if (e.target === lightbox) closeLightbox(); });
+
+      /* ---------- 祝福语 ---------- */
+      function renderBlessings() {
+        blessList.innerHTML = '';
+        const base = NY.getBase();
+        const custom = NY.getCustom();
+
+        base.forEach((g) => {
+          const item = document.createElement('div');
+          item.className = 'bless-item';
+          item.innerHTML =
+            '<div class="bless-body">' +
+              '<div class="bless-main"></div>' +
+              (g.sign ? '<div class="bless-sign"></div>' : '') +
+            '</div>' +
+            '<span class="bless-tag">基础</span>';
+          item.querySelector('.bless-main').textContent = g.main;
+          if (g.sign) item.querySelector('.bless-sign').textContent = g.sign;
+          blessList.appendChild(item);
+        });
+
+        custom.forEach((g, i) => {
+          const item = document.createElement('div');
+          item.className = 'bless-item';
+          const body = document.createElement('div');
+          body.className = 'bless-body';
+          const main = document.createElement('div');
+          main.className = 'bless-main';
+          main.textContent = g.main;
+          body.appendChild(main);
+          if (g.sign) {
+            const sign = document.createElement('div');
+            sign.className = 'bless-sign';
+            sign.textContent = g.sign;
+            body.appendChild(sign);
+          }
+          const del = document.createElement('button');
+          del.className = 'bless-del';
+          del.title = '删除该祝福语';
+          del.textContent = '✕';
+          del.addEventListener('click', () => { NY.removeCustom(i); renderBlessings(); });
+          item.appendChild(body);
+          item.appendChild(del);
+          blessList.appendChild(item);
+        });
+      }
+
+      blessAdd.addEventListener('click', () => {
+        const ok = NY.addCustom(blessMain.value, blessSign.value);
+        if (ok) {
+          blessMain.value = '';
+          blessSign.value = '';
+          renderBlessings();
+        }
+      });
+      blessMain.addEventListener('keydown', (e) => { if (e.key === 'Enter') blessAdd.click(); });
+
+      blessClear.addEventListener('click', () => {
+        NY.clearCustom();
+        renderBlessings();
+      });
+
+      renderBlessings();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
+  })();
+  </script>
+</body>
+</html>
